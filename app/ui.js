@@ -182,7 +182,9 @@
     const register = card('Register a new battery',
       el('p', { textContent: 'Not available yet. The same command can also erase engine adaptations, so it stays locked until the exact message is confirmed for this car.' }));
 
+    const known = F30.dme.KNOWN_VARIANTS.includes(state.variant);
     view.replaceChildren(
+      known ? '' : el('p', { class: 'warn', textContent: 'This engine computer is a variant the app has not been matched to. Treat the values below as unconfirmed, and check the Log tab for its number.' }),
       el('div', { class: 'toolbar' },
         el('button', { textContent: 'Refresh', onclick: () => run(showBattery) }),
         el('button', { class: 'quiet', textContent: useMiles() ? 'Show km' : 'Show miles', onclick: () => { store.set('units', useMiles() ? 'km' : 'mi'); run(showBattery); } })),
@@ -292,7 +294,7 @@
   // ---- log -----------------------------------------------------------------
 
   function showLog() {
-    const text = [`Engine computer variant: ${state.variant || 'not reported'}`, ...state.log].join('\n');
+    const text = [`Engine computer variant: ${state.variant || 'not reported'}${F30.dme.KNOWN_VARIANTS.includes(state.variant) ? ' (matches dme_bx8)' : ''}`, ...state.log].join('\n');
     const copied = el('span', { class: 'note', role: 'status' });
     const copy = async () => {
       if (F30.link.share) return F30.link.share(text);

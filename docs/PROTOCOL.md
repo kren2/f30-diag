@@ -29,16 +29,31 @@ It covers MEVD17.2.3 and DME 8.x, the two families used on this engine. All valu
 | `460C` | System voltage, × 0.023481 V | Documented |
 | `4606` | Battery current, × 0.08 − 200 A | Documented |
 | `4604`, `4807`, `4300`, `4402`, `4205` | Alternator current, rpm, coolant, oil, boost | Documented |
-| `402B` | Battery sensor: temperature, voltage, current | Derived, cross-checked with `460C` and `4606` |
-| `4023` | Byte 0 capacity, 1 health, 11 start limit, 17–22 charge today and 5 days back | Derived |
+| `402B` | Battery sensor: temperature, voltage, current | Voltage confirmed by a second project, the rest derived. Cross-checked with `460C` and `4606` |
+| `4023` | Byte 0 capacity, 1 health (byte − 128), 11 start limit, 17–22 charge today and 5 days back | Health and today's charge confirmed by a second project, the rest derived |
 | `4022` | Words 0–1 charge totals, 12 odometer, 18–19 last two registrations (× 10 km) | Derived, check the odometer |
 | `403B` | Usable capacity by month, replacement count, condition flags | Derived. Flag bits documented in the `mevd1725` and `DME8FF_L` listings |
-| `F150` | Variant index of the module | Documented, shown in the log |
+| `F150` | Variant index of the module. `0F 1D 20`, `22`, `24` and `26` mean `dme_bx8` applies | From a second project. The app warns on any other value |
 
 `4001` is described in the listing as battery charge, but its internal name is `dfmonitor`,
 an alternator load signal. The app does not use it.
 
 Replies with an unexpected size or an impossible value are shown as "Not available".
+
+## Compared with other projects (2026-12-21)
+
+- [bmw-self-service](https://github.com/lennoncarvalho/bmw-self-service) (Mac app, ENET) reads `402B` and `4023`
+  for `dme_bx8`. Its reply lengths, voltage formula, charge position, coolant and engine speed
+  agree with ours. It showed that health is stored as byte − 128, which we had wrong.
+  It also reports that the registration job sends "a specific payload" under `F030`, without giving it.
+- [klartext](https://github.com/HadiCherkaoui/klartext) lists the registration job, not its bytes.
+- [beemuu](https://github.com/ohgeeceee/beemuu) has a battery registration button using routine `0F01`. Its own
+  source says that number was invented as a placeholder. Do not copy it.
+- [OpenBimmer](https://github.com/openbimmer/openbimmer) (iPhone, Bluetooth adapter) uses standard OBD-II only.
+
+bmw-self-service works from the same BMW file (`dme_bx8`) as our listing, so agreement checks our reading
+of that file, not the file itself or this car. It says it also checked the `4023` length and charge position
+against a separate diagnostic app. None of this is a test on our car.
 
 ## Faults
 

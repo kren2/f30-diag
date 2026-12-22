@@ -35,7 +35,7 @@
         case 0x4402: return w(Math.round((29 + 48) / 0.75));
         case 0x4205: return w(Math.round((1008 * 256) / 20));
         case 0x402b: return [...w(214), ...w(Math.round((volts - 6) / 0.00025)), ...current, ...new Array(22).fill(0)];
-        case 0x4023: return [80, 71, 68, 12, 40, 11, 11, 12, 12, 12, 12, 46, 46, 46, 45, 45, 45, 67, 69, 72, 70, 74, 75, 0, 0, 0, 0, 0];
+        case 0x4023: return [80, 71 + 128, 68, 12, 40, 11, 11, 12, 12, 12, 12, 46, 46, 46, 45, 45, 45, 67, 69, 72, 70, 74, 75, 0, 0, 0, 0, 0, 0];
         case 0x4022: {
           const words = new Array(20).fill(0);
           words[0] = 5120;
@@ -56,7 +56,7 @@
       if (uds[0] === 0x22) {
         const did = (uds[1] << 8) | uds[2];
         let data = null;
-        if (did === 0xf150) data = [0x0f, target, 0x40];
+        if (did === 0xf150) data = target === 0x12 ? [0x0f, 0x1d, 0x24] : [0x0f, target, 0x40];
         else if (did === 0xf190 && target === 0x10) data = Array.from(VIN, (c) => c.charCodeAt(0));
         else if (target === 0x12) data = this.dmeData(did);
         return data ? [[0x62, uds[1], uds[2], ...data]] : refuse(0x31);

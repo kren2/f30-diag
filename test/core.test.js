@@ -96,6 +96,21 @@ test('scaling limits match the ranges printed in the ECU file', () => {
   assert.equal(live('altCurrent', 0xff, 0xf8), -1);
 });
 
+// Expected results taken from an independent project, not from our own simulator:
+// github.com/lennoncarvalho/bmw-self-service (offsets count from the 62 xx xx header).
+test('battery records agree with an independent decoder', () => {
+  const { dme } = F30;
+  const aep2 = new Uint8Array(32); // 32-byte reply, health at 4 as byte - 128, charge at 20
+  aep2.set([0x62, 0x40, 0x23, 90, 128 + 83]);
+  aep2[20] = 64;
+  const state = dme.decodeAep2(aep2.slice(3));
+  assert.equal(state.health, 83);
+  assert.equal(state.charge, 64);
+  const ibs = new Uint8Array(31); // 31-byte reply, voltage at 5..6, x 0.00025 + 6
+  ibs.set([0x62, 0x40, 0x2b, 0, 200, 0x61, 0xa8]);
+  assert.equal(dme.decodeIbs(ibs.slice(3)).voltage, 12.25);
+});
+
 test('implausible or badly sized battery data is refused', () => {
   const { dme } = F30;
   assert.equal(dme.decodeIbs(Uint8Array.from([0, 214, 0, 0, 0, 0])).ok, false);

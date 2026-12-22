@@ -5,7 +5,9 @@
 
   const u16 = (b, i) => (b[i] << 8) | b[i + 1];
   const s16 = (b, i) => (u16(b, i) << 16) >> 16;
-  const s8 = (b, i) => (b[i] << 24) >> 24;
+
+  // Module variant numbers (F150) for which the dme_bx8 file is the right one.
+  const KNOWN_VARIANTS = ['0F 1D 20', '0F 1D 22', '0F 1D 24', '0F 1D 26'];
 
   const DID = { AEP1: 0x4022, AEP2: 0x4023, IBS: 0x402b, BZE: 0x403b };
 
@@ -53,7 +55,7 @@
     const charge = Array.from(b.slice(17, 23));
     if (b[0] < 30 || b[0] > 130) return bad('battery capacity out of range');
     if (charge[0] > 100) return bad('charge level out of range');
-    const soh = s8(b, 1);
+    const soh = b[1] - 128; // stored with an offset of 128, not as a signed byte
     return {
       ok: true,
       capacityAh: b[0],
@@ -103,6 +105,6 @@
     };
   }
 
-  F30.dme = { ADDRESS: 0x12, DID, LIVE, decodeLive, decodeIbs, crossCheckIbs, decodeAep1, decodeAep2, decodeBze };
+  F30.dme = { ADDRESS: 0x12, KNOWN_VARIANTS, DID, LIVE, decodeLive, decodeIbs, crossCheckIbs, decodeAep1, decodeAep2, decodeBze };
   if (typeof module !== 'undefined') module.exports = F30;
 })(globalThis);
