@@ -1,0 +1,193 @@
+// UDS request/response on top of HSFZ, with the safety policy in one place:
+// nothing reaches the car unless policyCheck() lets it through.
+(function (root) {
+  const F30 = (root.F30 = root.F30 || {});
+  const { CONTROL, GATEWAY_ERRORS } = F30.hsfz;
+
+  const NRC = {
+    0x10: 'general reject',
+    0x11: 'service not supported',
+    0x12: 'sub-function not supported',
+    0x13: 'wrong message length or format',
+    0x21: 'busy, try again',
+    0x22: 'conditions not correct (is the ignition on?)',
+    0x24: 'request sequence error',
+    0x31: 'not supported by this module',
+    0x33: 'security access denied',
+    0x72: 'general programming failure',
+    0x78: 'still working',
+    0x7e: 'not available in this session',
+    0x7f: 'service not available in this session',
+    0x83: 'engine is running',
+  };
+
+  class DiagError extends Error {
+    constructor(kind, message, extra) {
+      super(message);
+      this.name = 'DiagError';
+      this.kind = kind; // policy | closed | gateway | no-ack | timeout | negative | malformed
+      Object.assign(this, extra);
+    }
+  }
+
+  const CLEAR_FAULTS = [0x14, 0xff, 0xff, 0xff];
+
+  // INFERRED, NOT CONFIRMED. See docs/PROTOCOL.md, "Battery registration".
+  // Routine F030 also resets engine adaptations, chosen by these same three bytes.
+  const REGISTER_BATTERY = [0x31, 0x01, 0xf0, 0x30, 0x00, 0x10, 0x00];
+
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+  function policyCheck(uds, intent, allowRegistration) {
+    const bytes = Array.from(uds);
+    if (bytes[0] === 0x22 && bytes.length === 3) return;
+    if (bytes[0] === 0x19 && bytes[1] === 0x02 && bytes.length === 3) return;
+    if (intent === 'clear-faults' && same(bytes, CLEAR_FAULTS)) return;
+    if (intent === 'register-battery' && allowRegistration && same(bytes, REGISTER_BATTERY)) return;
+    throw new DiagError('policy', `Blocked: ${F30.toHex(bytes)} is not on the allowed list`);
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  class UdsClient {
+    // transport: { send(Uint8Array): Promise, onData, onClose }
+    constructor(transport, options = {}) {
+      this.transport = transport;
+      this.tester = options.tester ?? 0xf4;
+      this.allowRegistration = options.allowRegistration === true;
+      this.log = options.log || (() => {});
+      this.timing = { ack: 3000, response: 2000, pending: 10000, pendingMax: 60000, probe: 800, busyWait: 200, ...options.timing };
+      this.parser = new F30.hsfz.FrameParser();
+      this.queue = Promise.resolve();
+      this.waiter = null;
+      this.closed = false;
+      transport.onData = (chunk) => this._onData(chunk);
+      transport.onClose = (reason) => this._onClose(reason);
+    }
+
+    // One request at a time: replies carry no sequence number to match on.
+    request(target, uds, options = {}) {
+      const run = this.queue.then(() => this._withBusyRetry(target, uds, options));
+      this.queue = run.catch(() => {});
+      return run;
+    }
+
+    async _withBusyRetry(target, uds, options) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this._exchange(target, uds, options);
+        } catch (error) {
+          // Only reads are repeated. A write is never sent twice.
+          const isRead = uds[0] === 0x22 || uds[0] === 0x19;
+          if (error.nrc !== 0x21 || !isRead || attempt >= 3) throw error;
+          await sleep(this.timing.busyWait);
+        }
+      }
+    }
+
+    async _exchange(target, uds, options) {
+      policyCheck(uds, options.intent, this.allowRegistration);
+      if (this.closed) throw new DiagError('closed', 'Not connected to the car');
+      const reply = new Promise((resolve, reject) => {
+        this.waiter = { target, uds, resolve, reject, acked: false, timer: null, started: Date.now(), timeout: options.timeout };
+      });
+      reply.catch(() => {});
+      const waiter = this.waiter;
+      this._arm(this.timing.ack, 'no-ack', 'The car did not acknowledge the request');
+      this.log('tx', target, uds);
+      try {
+        await this.transport.send(F30.hsfz.encodeDiag(this.tester, target, uds));
+      } catch (error) {
+        // A failed write means the socket is gone, even if nobody reported it.
+        this._onClose(`The connection to the car was lost (${error.message})`);
+      }
+      return reply;
+    }
+
+    _arm(ms, kind, message) {
+      const waiter = this.waiter;
+      clearTimeout(waiter.timer);
+      waiter.timer = setTimeout(() => this._settle(waiter, 'reject', new DiagError(kind, message)), ms);
+    }
+
+    _settle(waiter, how, value) {
+      if (this.waiter !== waiter) return;
+      clearTimeout(waiter.timer);
+      this.waiter = null;
+      waiter[how](value);
+    }
+
+    _onClose(reason) {
+      if (this.closed) return;
+      this.closed = true;
+      if (this.waiter) {
+        this._settle(this.waiter, 'reject', new DiagError('closed', reason || 'The connection to the car was lost'));
+      }
+      if (this.onClosed) this.onClosed(reason);
+    }
+
+    _onData(chunk) {
+      let frames;
+      try {
+        frames = this.parser.push(chunk);
+      } catch (error) {
+        this._onClose(error.message);
+        if (this.transport.close) this.transport.close();
+        return;
+      }
+      frames.forEach((frame) => this._onFrame(frame));
+    }
+
+    _onFrame({ control, payload }) {
+      if (control === CONTROL.ALIVE_REQUEST) {
+        // The gateway drops testers that do not answer this.
+        Promise.resolve(
+          this.transport.send(F30.hsfz.encode(CONTROL.ALIVE_RESPONSE, Uint8Array.from([0x00, this.tester])))
+        ).catch(() => {});
+        return;
+      }
+      const waiter = this.waiter;
+      if (!waiter) return;
+      if (GATEWAY_ERRORS[control] || (control >= 0x40 && control <= 0x4f)) {
+        const text = GATEWAY_ERRORS[control] || `gateway error 0x${control.toString(16)}`;
+        this._settle(waiter, 'reject', new DiagError('gateway', `Gateway: ${text}`, { control }));
+        return;
+      }
+      if (control === CONTROL.ACK) {
+        if (payload[1] === waiter.target && !waiter.acked) {
+          waiter.acked = true;
+          this._arm(waiter.timeout ?? this.timing.response, 'timeout', 'The module did not answer');
+        }
+        return;
+      }
+      if (control !== CONTROL.DIAG || payload[0] !== waiter.target || payload[1] !== this.tester) return;
+      this._onReply(waiter, payload.slice(2));
+    }
+
+    _onReply(waiter, uds) {
+      const service = waiter.uds[0];
+      if (uds[0] === 0x7f && uds[1] === service) {
+        this.log('rx', waiter.target, uds);
+        const nrc = uds[2];
+        if (nrc === 0x78) {
+          waiter.acked = true;
+          const left = this.timing.pendingMax - (Date.now() - waiter.started);
+          this._arm(Math.max(0, Math.min(this.timing.pending, left)), 'timeout', 'The module kept asking for more time');
+          return;
+        }
+        const code = (nrc ?? 0).toString(16).padStart(2, '0').toUpperCase();
+        this._settle(waiter, 'reject', new DiagError('negative', `Module refused: ${NRC[nrc] || 'unknown reason'} (0x${code})`, { nrc }));
+        return;
+      }
+      // Drop late replies that belong to an earlier, timed-out request.
+      if (uds[0] !== service + 0x40) return;
+      const echoed = { 0x22: 2, 0x19: 1, 0x31: 3 }[service] || 0;
+      for (let i = 1; i <= echoed; i++) if (uds[i] !== waiter.uds[i]) return;
+      this.log('rx', waiter.target, uds);
+      this._settle(waiter, 'resolve', uds.slice(1 + echoed));
+    }
+  }
+
+  F30.uds = { UdsClient, DiagError, policyCheck, CLEAR_FAULTS, REGISTER_BATTERY };
+  if (typeof module !== 'undefined') module.exports = F30;
+})(globalThis);

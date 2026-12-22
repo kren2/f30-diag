@@ -1,0 +1,12 @@
+{
+  "name": "f30-diag",
+  "version": "0.1.0",
+  "description": "Personal diagnostic app for a BMW F30 over an ENET cable",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "node laptop/server.js",
+    "demo": "node laptop/server.js --demo",
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,44 @@
+// Finds the car on the ENET cable: a UDP broadcast on port 6811, answered with MAC and VIN.
+const dgram = require('node:dgram');
+const os = require('node:os');
+const F30 = require('../app/core/index.js');
+
+function broadcastOf(address, netmask) {
+  const ip = address.split('.').map(Number);
+  const mask = netmask.split('.').map(Number);
+  return ip.map((octet, i) => (octet & mask[i]) | (~mask[i] & 255)).join('.');
+}
+
+function localTargets() {
+  return Object.values(os.networkInterfaces()).flat()
+    .filter((a) => a.family === 'IPv4' && !a.internal)
+    .map((a) => ({ bind: a.address, to: broadcastOf(a.address, a.netmask) }));
+}
+
+async function discover({ targets = localTargets(), port = 6811, waitMs = 2500 } = {}) {
+  const found = new Map();
+  await Promise.all(targets.map(({ bind, to }) => new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4');
+    const timers = [];
+    const finish = () => {
+      timers.forEach(clearTimeout);
+      try { socket.close(); } catch { /* already closed */ }
+      resolve();
+    };
+    socket.on('error', finish);
+    socket.on('message', (message, from) => {
+      const ident = message.length > 6 && message[5] === F30.hsfz.CONTROL.IDENT
+        ? F30.hsfz.parseIdent(message.subarray(6).toString('latin1')) : null;
+      if (ident) found.set(from.address, { address: from.address, ...ident });
+    });
+    socket.bind(0, bind, () => {
+      socket.setBroadcast(true);
+      const ask = () => socket.send(F30.hsfz.encode(F30.hsfz.CONTROL.IDENT, []), port, to, () => {});
+      ask();
+      timers.push(setTimeout(ask, waitMs / 3), setTimeout(finish, waitMs));
+    });
+  })));
+  return [...found.values()];
+}
+
+module.exports = { discover, broadcastOf };

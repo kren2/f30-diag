@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>F30 Diagnostics</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>F30 Diagnostics</h1>
+    <p id="status" role="status">Not connected</p>
+  </div>
+  <button id="disconnect" class="quiet" hidden>Disconnect</button>
+</header>
+
+<main>
+  <section id="connect">
+    <ol class="steps">
+      <li>Plug the ENET cable into the port under the dash.</li>
+      <li id="step-adapter">Connect the other end to this laptop’s Ethernet port.</li>
+      <li>Switch the ignition on, engine off. Wait about 20 seconds.</li>
+    </ol>
+    <form id="connect-form">
+      <label for="host">Car address</label>
+      <div class="row">
+        <input id="host" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="169.254.x.x">
+        <button type="submit" class="primary">Connect</button>
+      </div>
+    </form>
+    <p id="connect-error" class="error" role="alert" hidden></p>
+    <div id="find-area">
+      <button id="find">Find the car’s address</button>
+      <ul id="found" class="list" aria-live="polite"></ul>
+    </div>
+    <p id="phone-hint" class="note" hidden>Find the address once with the laptop app, then enter it here. This phone remembers it.</p>
+    <button id="demo" class="quiet">Try it with a simulated car</button>
+  </section>
+
+  <section id="view-battery" class="view" hidden></section>
+  <section id="view-faults" class="view" hidden></section>
+  <section id="view-live" class="view" hidden></section>
+  <section id="view-log" class="view" hidden></section>
+</main>
+
+<nav id="tabs" hidden aria-label="Sections">
+  <button data-tab="battery">Battery</button>
+  <button data-tab="faults">Faults</button>
+  <button data-tab="live">Live</button>
+  <button data-tab="log">Log</button>
+</nav>
+
+<dialog id="confirm">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-text"></p>
+  <div class="row end">
+    <button id="confirm-no">Cancel</button>
+    <button id="confirm-yes" class="danger">Clear codes</button>
+  </div>
+</dialog>
+
+<script src="core/hsfz.js"></script>
+<script src="core/uds.js"></script>
+<script src="core/dme.js"></script>
+<script src="core/car.js"></script>
+<script src="core/simcar.js"></script>
+<script src="transport.js"></script>
+<script src="ui.js"></script>
+</body>
+</html>
