@@ -59,6 +59,16 @@ test('discovery finds the simulated car', async (t) => {
   assert.equal(broadcastOf('169.254.7.9', '255.255.0.0'), '169.254.255.255');
 });
 
+test('a car that answers without a readable VIN is still found', async (t) => {
+  const dgram = require('node:dgram');
+  const car = dgram.createSocket('udp4');
+  car.on('message', (_, from) => car.send(F30.hsfz.encode(0x11, Buffer.from('DIAGADR10')), from.port, from.address));
+  await new Promise((resolve) => car.bind(0, '127.0.0.1', resolve));
+  t.after(() => car.close());
+  const found = await discover({ targets: [{ bind: '127.0.0.1', to: '127.0.0.1' }], port: car.address().port, waitMs: 200 });
+  assert.deepEqual(found, [{ address: '127.0.0.1', via: '127.0.0.1', vin: null, mac: null }]);
+});
+
 test('other websites and remote targets are refused', async (t) => {
   const { port, post } = await setup(t);
   assert.equal((await post('close', {}, { Origin: 'https://evil.example' })).status, 403);

@@ -174,18 +174,81 @@
       return this.client.request(address, F30.uds.CLEAR_FAULTS, { intent: 'clear-faults', timeout: 5000 });
     }
 
-    // Not offered by any screen. The client refuses it unless it was built with
-    // allowRegistration, which only the tests do. See docs/PROTOCOL.md.
-    async registerBattery() {
-      const read = async () => dme.decodeAep1(await this.read(dme.ADDRESS, dme.DID.AEP1));
-      const before = await read();
-      if (!before.ok) throw new Error(`Cannot verify a registration on this car: ${before.why}`);
-      await this.client.request(dme.ADDRESS, F30.uds.REGISTER_BATTERY, { intent: 'register-battery', timeout: 5000 });
-      const after = await read();
-      const verified = after.ok && after.lastRegistration !== null &&
-        Math.abs(after.lastRegistration - after.odometer) <= 20 &&
-        after.previousRegistration === before.lastRegistration;
-      return { before, after, verified };
+    // Everything that must be true before a registration may be sent. Reads only.
+    // journal: { get(), set(entry) } remembers a registration across connections.
+    async checkRegistration({ journal } = {}) {
+      const problems = [];
+      const live = async (id) => {
+        const item = dme.LIVE.find((entry) => entry.id === id);
+        const { bytes } = await this.tryRead(dme.ADDRESS, item.did);
+        const result = bytes ? dme.decodeLive(item, bytes) : { ok: false };
+        return result.ok ? result.value : null;
+      };
+      const variant = await this.readDmeVariant();
+      if (!dme.KNOWN_VARIANTS.includes(variant)) problems.push('This engine computer is not one the command is documented for.');
+      const voltage = await live('voltage');
+      if (voltage === null) problems.push('The battery voltage could not be read.');
+      else if (voltage < 12) problems.push(`The battery is at ${voltage.toFixed(1)} V. Charge it to at least 12 V first.`);
+      const { bytes } = await this.tryRead(dme.ADDRESS, dme.DID.AEP1);
+      const record = bytes ? dme.decodeAep1(bytes) : { ok: false };
+      if (!record.ok) problems.push('The battery history could not be read, so the result could not be checked.');
+      else if (record.lastRegistration !== null && Math.abs(record.odometer - record.lastRegistration) <= 20) {
+        problems.push('A battery is already registered at this mileage.');
+      }
+      const earlier = journal?.get();
+      if (earlier && !(record.ok && Math.abs(record.odometer - earlier.odometer) > 1000)) {
+        problems.push(`This app already sent a registration on ${earlier.date}. It does not send another one so soon.`);
+      }
+      // Last, so that as little time as possible passes before the message goes out.
+      const engineOffAt = Date.now();
+      const rpm = await live('rpm');
+      if (rpm === null) problems.push('The engine speed could not be read.');
+      else if (rpm > 0) problems.push('The engine is running. Switch it off and leave the ignition on.');
+      return { problems, record, engineOffAt };
+    }
+
+    // Sends the registration once, never again, then reads the record back.
+    // outcome: blocked (nothing sent) | verified | accepted (record not updated yet) | refused | unknown
+    async registerBattery({ settle = 1000, journal } = {}) {
+      const { problems, record: before, engineOffAt } = await this.checkRegistration({ journal });
+      if (problems.length) return { outcome: 'blocked', problems };
+      if (this.client.registrationSent) return { outcome: 'blocked', problems: ['The registration was already sent once.'] };
+      if (journal) {
+        // Written first: if the app dies while sending, it still knows.
+        journal.set({ odometer: before.odometer, date: new Date().toDateString() });
+        if (journal.get()?.odometer !== before.odometer) {
+          return { outcome: 'blocked', problems: ['This device could not save a note that the registration was sent.'] };
+        }
+      }
+      let outcome = 'accepted';
+      let why = null;
+      this.client.allowRegistration = true;
+      try {
+        await this.client.request(dme.ADDRESS, F30.uds.REGISTER_BATTERY,
+          { intent: 'register-battery', timeout: 5000, notAfter: engineOffAt + 3000 });
+      } catch (error) {
+        why = error.message;
+        if (!this.client.registrationSent) {
+          journal?.set(null);
+          return { outcome: 'blocked', problems: [why] };
+        }
+        // Only a plain no from the module itself is a refusal. After "still working",
+        // or when the gateway objects, the routine may have run.
+        outcome = error.kind === 'negative' && !error.pending ? 'refused' : 'unknown';
+      } finally {
+        this.client.allowRegistration = false;
+      }
+      for (let attempt = 0; attempt < 3 && !this.client.closed; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, settle));
+        const { bytes } = await this.tryRead(dme.ADDRESS, dme.DID.AEP1).catch(() => ({}));
+        const after = bytes ? dme.decodeAep1(bytes) : { ok: false };
+        if (after.ok && after.lastRegistration !== null && after.lastRegistration !== before.lastRegistration &&
+            Math.abs(after.lastRegistration - after.odometer) <= 20) {
+          return { outcome: 'verified', before, after };
+        }
+      }
+      if (outcome === 'refused') journal?.set(null);
+      return { outcome, why, before };
     }
   }
 

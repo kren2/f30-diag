@@ -25,6 +25,7 @@ function localAddressFor(host, interfaces = os.networkInterfaces()) {
 
 async function discover({ targets = localTargets(), port = 6811, waitMs = 2500 } = {}) {
   const found = new Map();
+  let blocked = false;
   await Promise.all(targets.map(({ bind, to }) => new Promise((resolve) => {
     const socket = dgram.createSocket('udp4');
     const timers = [];
@@ -35,17 +36,23 @@ async function discover({ targets = localTargets(), port = 6811, waitMs = 2500 }
     };
     socket.on('error', finish);
     socket.on('message', (message, from) => {
-      const ident = message.length > 6 && message[5] === F30.hsfz.CONTROL.IDENT
-        ? F30.hsfz.parseIdent(message.subarray(6).toString('latin1')) : null;
-      if (ident) found.set(from.address, { address: from.address, via: bind, ...ident });
+      if (message.length <= 6 || message[5] !== F30.hsfz.CONTROL.IDENT) return;
+      // The address is what matters, so a reply without a readable VIN still counts.
+      const ident = F30.hsfz.parseIdent(message.subarray(6).toString('latin1')) || { vin: null, mac: null };
+      found.set(from.address, { address: from.address, via: bind, ...ident });
     });
     socket.bind(0, bind, () => {
       socket.setBroadcast(true);
-      const ask = () => socket.send(F30.hsfz.encode(F30.hsfz.CONTROL.IDENT, []), port, to, () => {});
+      const ask = () => socket.send(F30.hsfz.encode(F30.hsfz.CONTROL.IDENT, []), port, to, (error) => {
+        if (error && ['EHOSTUNREACH', 'EPERM', 'EACCES'].includes(error.code) && bind.startsWith('169.254.')) blocked = true;
+      });
       ask();
       timers.push(setTimeout(ask, waitMs / 3), setTimeout(finish, waitMs));
     });
   })));
+  if (!found.size && blocked) {
+    throw new Error('This computer did not allow the search. On a Mac, open System Settings > Privacy & Security > Local Network, allow the app this was started from, turn Wi-Fi off and try again.');
+  }
   return [...found.values()];
 }
 

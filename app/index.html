@@ -22,7 +22,7 @@
     <ol class="steps">
       <li>Plug the ENET cable into the port under the dash.</li>
       <li id="step-adapter">Connect the other end to this laptop’s Ethernet port.</li>
-      <li>Switch the ignition on, engine off. Wait about 20 seconds.</li>
+      <li>Switch the ignition on, engine off. Wait about a minute.</li>
     </ol>
     <form id="connect-form">
       <label for="host">Car address</label>
@@ -37,7 +37,7 @@
       <button id="find">Find the car’s address</button>
       <ul id="found" class="list" aria-live="polite"></ul>
     </div>
-    <p id="phone-hint" class="note" hidden>Find the address once with the laptop app, then enter it here. This phone remembers it.</p>
+    <p id="phone-hint" class="note" hidden>Find the address once with the laptop app, then enter it here. This phone remembers it. If it does not connect, turn on Airplane Mode, turn Wi-Fi off, and check that Settings &gt; Ethernet shows an address starting with 169.254.</p>
     <button id="demo" class="quiet">Try it with a simulated car</button>
     <div><button id="last-log" class="quiet" hidden></button> <span id="last-log-note" class="note" role="status"></span></div>
   </section>

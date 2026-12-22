@@ -17,7 +17,7 @@ answers with `0x13`. Discovery is a UDP broadcast to port 6811, answered with MA
 
 As in EdiabasLib, the acknowledgement may take 5 seconds, and a read that gets control word `FF`
 (nack) is sent again. If a module was acknowledged before and no longer is, the app treats the
-connection as lost.
+connection as lost. An acknowledgement without addresses is accepted, also as in EdiabasLib.
 
 Sources: [Scapy HSFZ layer](https://github.com/secdev/scapy/blob/master/scapy/contrib/automotive/bmw/hsfz.py),
 [EdiabasLib ENET interface](https://github.com/uholeschak/ediabaslib/blob/master/EdiabasLib/EdiabasLib/EdInterfaceEnet.cs).
@@ -64,31 +64,46 @@ against a separate diagnostic app. None of this is a test on our car.
 - Read: `19 02 0C`, the same request the ECU file uses.
 - Clear: `14 FF FF FF`, sent to one module at a time, never repeated automatically.
 
-## Battery registration (inferred, locked)
+## Battery registration (not yet tried on a car with this app)
 
-The listing has two jobs on the same routine, `31 01 F030`:
+Message: `31 01 F0 30 00 10 00`, to the engine computer only.
 
-- `STEUERN_BATTERIETAUSCH_REGISTRIEREN` registers a battery replacement. It takes no
-  arguments, and the bytes it sends are not shown.
-- `ADAP_SELEKTIV_LOESCHEN` clears selected adaptations using three selection bytes. Bit 4 of
-  the second byte is marked "battery replacement, only through its own job". Its neighbours
-  reset throttle, idle, knock control, valvetrain, VANOS and fuel pump adaptations.
+BMW's descriptions, from the [ECU file listings](https://github.com/emdzej/ediabasx-docs-sgbd):
 
-Together they suggest `31 01 F0 30 00 10 00`. That is a deduction, not a confirmed message.
-If the byte order were different, the same message could reset an engine adaptation instead.
+- `31 01 F030`: `dme_bx8` names this routine for `STEUERN_BATTERIETAUSCH_REGISTRIEREN`, which
+  takes no arguments.
+- Three selection bytes follow. `dme_bx8` lists every bit of them. The battery is bit 4 of the second
+  byte, mask `0x10` ("only through its own job"). Each engine adaptation has its own bit, and all of
+  those are 0 here. `00 10 00` is also the same in either byte order.
+- 84 older engine files print the whole message for the same job, `31 30 00 10 00`.
 
-`registerBattery()` exists and is tested on the simulator. No screen offers it, and the app
-never sets the option that would allow it.
+Checked against other work:
 
-To unlock it, get one independent confirmation of the exact bytes for this engine computer:
+- [Fake Car](https://github.com/kdrcoding/fake-car) expects exactly `3101F030 001000` at address `12` in
+  `ServiceTests.cs`. Its author also makes E-Sys MAX, which registers batteries on F and G series cars.
+  The test does not say whether the bytes were recorded or written by hand.
+- [BimmerDis](https://github.com/radelbro/BimmerDis) includes the disassembled `mev9n46` file. The job sends
+  exactly the bytes its description prints, so these descriptions can be trusted.
+- [Klemme15](https://github.com/Expos-AI/Klemme15) registered a battery on a real E90 with the older form, and
+  leaves out this same bit when it resets engine adaptations.
 
-1. An EDIABAS or EdiabasLib trace of the job, which prints the request (`_REQUEST`). This
-   can be made against a simulated ECU, with no car.
-2. Or a network capture while another tool registers a battery on a B46/B48 car.
+What is missing: a recording from a real B46/B48 car. The most likely surprise is a refusal.
 
-If the bytes match, first check on the car that `4022` reads back correctly, because that is
-how a registration is verified: the last registration must become the current odometer.
+Before sending, `registerBattery()` requires a known engine computer variant, at least 12 V, a readable
+`4022` record, no registration at the current mileage, and engine speed 0. Engine speed is read last,
+and the message is dropped if it cannot leave within 3 seconds of that. The screen also asks whether a
+new battery was fitted, and does not start during a fault scan.
 
-Registration tells the car the battery is new. It does not change the stored capacity or
-type. A different size or a change between AGM and standard also needs coding, which this
-app does not do.
+The message is sent once:
+
+- `UdsClient` allows one registration per connection, whatever came back.
+- The page saves the mileage before sending, and blocks another registration for 1,000 km. Only a plain
+  refusal, or proof that nothing was sent, removes that note. Each device keeps its own note.
+- A disconnect drops everything still queued, and an old connection cannot write to a newer one.
+
+Then the record is read back. Only a changed record counts as done. Only a plain refusal counts as
+refused: after "still working" (`78`), a gateway error or a lost connection, the result is unknown.
+
+Registration does not change the stored capacity or type. A different size, or a change between
+AGM and standard, also needs coding. This app does not code: that means rewriting the body
+computer's configuration with data matched to its software version.

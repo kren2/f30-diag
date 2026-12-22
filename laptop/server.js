@@ -33,7 +33,10 @@ function createServer({ carPort = 6801, find = discover } = {}) {
 
   const connect = (host) => new Promise((resolve, reject) => {
     drop();
-    const next = net.createConnection({ host, port: carPort, localAddress: seenVia.get(host) || localAddressFor(host) });
+    // The adapter gets a new address when it is plugged in again, so an old one is dropped.
+    const mine = Object.values(os.networkInterfaces()).flat().map((a) => a.address);
+    const via = mine.includes(seenVia.get(host)) ? seenVia.get(host) : localAddressFor(host);
+    const next = net.createConnection({ host, port: carPort, localAddress: via });
     const timer = setTimeout(() => next.destroy(new Error('No answer at this address')), 5000);
     next.setNoDelay(true);
     next.once('connect', () => { clearTimeout(timer); socket = next; resolve(); });

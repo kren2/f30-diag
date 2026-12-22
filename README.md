@@ -12,7 +12,7 @@ trusting any number.
 - Tested with a simulated car, on Mac and in the iPhone simulator: protocol, decoding, screens,
   laptop mode, lost connections.
 - The iPhone app builds with Xcode 27.3 and is signed with a personal team.
-- Not done: any test on a real car, and battery registration.
+- Not done: any test on a real car, including battery registration.
 
 Next step: the first connection to the car, below.
 
@@ -24,12 +24,13 @@ Next step: the first connection to the car, below.
 | Faults | Scans every module, reads its codes, clears them one module at a time after a confirmation |
 | Live | Voltage, currents, engine speed, temperatures, boost |
 | Log | Every message exchanged, with the VIN left out |
-| Battery registration | **Locked.** See "Battery registration" in `docs/PROTOCOL.md` |
+| New battery | Registers a new battery of the same size and type, once, after checks and a question. **Not tried on a car yet.** See "Battery registration" in `docs/PROTOCOL.md` |
+| Coding | Not included. A battery of another size or type needs it |
 
 **Ask Claude about this** appears next to errors, fault codes and battery readings. It prepares a
 question with the details and the log, without the VIN, for you to send. The app sends nothing itself.
 
-Reads and clearing fault codes are the only messages that can leave the app. Anything
+Reads, clearing fault codes and registering a battery are the only messages that can leave the app. Anything
 else is refused in one place, `policyCheck()` in `app/core/uds.js`.
 
 ## 1. Check it on the car with the laptop
@@ -72,7 +73,8 @@ With a free account the app stops opening after 7 days. Press Run in Xcode again
 ## 3. Use the iPhone in the car
 
 1. Plug a USB-C Ethernet adapter into the iPhone and the ENET cable into the adapter.
-2. Ignition on, wait about 20 seconds.
+2. Turn on Airplane Mode and turn Wi-Fi off. Ignition on, wait about a minute, until
+   **Settings > Ethernet** on the iPhone shows an address starting with 169.254.
 3. Enter the address from step 1 and tap Connect. Allow local network access when asked.
 
 The app cannot search for the car on the iPhone. iOS only allows that kind of search with

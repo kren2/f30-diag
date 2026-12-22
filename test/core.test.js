@@ -64,7 +64,8 @@ test('only reads pass the policy by default', () => {
 test('a blocked request puts nothing on the wire', async () => {
   const { client, transport, car } = connect();
   await assert.rejects(client.request(0x12, [0x2e, 0x10, 0x00, 1]), { kind: 'policy' });
-  await assert.rejects(car.registerBattery(), { kind: 'policy' });
+  await assert.rejects(client.request(0x12, F30.uds.REGISTER_BATTERY, { intent: 'register-battery' }), { kind: 'policy' });
+  await car.checkRegistration();
   assert.ok(transport.sent.every((b) => b[8] === 0x22));
 });
 
@@ -149,11 +150,71 @@ test('clearing faults targets one module', async () => {
   assert.deepEqual(sim.requests.filter((r) => r.uds[0] === 0x14), [{ target: 0x12, uds: [0x14, 0xff, 0xff, 0xff] }]);
 });
 
-test('registration verifies itself by reading back (simulator only)', async () => {
-  const { car } = connect({ allowRegistration: true });
-  const result = await car.registerBattery();
-  assert.equal(result.verified, true);
+const registrations = (sim) => sim.requests.filter((r) => r.uds[0] === 0x31);
+
+test('registration is sent once, to the engine computer, and read back', async () => {
+  const { car, sim, client } = connect();
+  const result = await car.registerBattery({ settle: 1 });
+  assert.equal(result.outcome, 'verified');
   assert.equal(result.after.lastRegistration, 84210);
+  assert.deepEqual(registrations(sim), [{ target: 0x12, uds: [0x31, 0x01, 0xf0, 0x30, 0x00, 0x10, 0x00] }]);
+  // The gate is shut again, and the same mileage is refused a second time.
+  await assert.rejects(client.request(0x12, F30.uds.REGISTER_BATTERY, { intent: 'register-battery' }), { kind: 'policy' });
+  assert.equal((await car.registerBattery({ settle: 1 })).outcome, 'blocked');
+  assert.equal(registrations(sim).length, 1);
+});
+
+test('registration is not sent unless every check passes', async () => {
+  const broken = {
+    'engine running': [0x4807, [0x0c, 0x80]], 'engine speed unreadable': [0x4807, null],
+    'battery flat': [0x460c, [0x01, 0xf0]], 'voltage unreadable': [0x460c, null],
+    'history unreadable': [0x4022, null], 'history too short': [0x4022, [1, 2, 3]],
+  };
+  for (const [name, [did, bytes]] of Object.entries(broken)) {
+    const sim = new F30.SimCar();
+    const real = sim.dmeData.bind(sim);
+    sim.dmeData = (d) => (d === did ? bytes : real(d));
+    const result = await connect({ sim }).car.registerBattery({ settle: 1 });
+    assert.equal(result.outcome, 'blocked', name);
+    assert.equal(result.problems.length, 1, name);
+    assert.equal(registrations(sim).length, 0, name);
+  }
+  const sim = new F30.SimCar();
+  const real = sim.answer.bind(sim);
+  sim.answer = (t, u) => (u[1] === 0xf1 && u[2] === 0x50 ? [[0x62, 0xf1, 0x50, 0x0f, 0x1d, 0x99]] : real(t, u));
+  assert.equal((await connect({ sim }).car.registerBattery({ settle: 1 })).outcome, 'blocked');
+  assert.equal(registrations(sim).length, 0);
+});
+
+test('a refused, silent or unrecorded registration is reported and never repeated', async () => {
+  const replies = { refused: [[0x7f, 0x31, 0x22]], unknown: [], accepted: [[0x71, 0x01, 0xf0, 0x30]] };
+  for (const [outcome, reply] of Object.entries({ ...replies, busy: [[0x7f, 0x31, 0x21]] })) {
+    const sim = new F30.SimCar();
+    const real = sim.answer.bind(sim);
+    let sent = 0;
+    sim.answer = (t, u) => { if (u[0] !== 0x31) return real(t, u); sent++; return reply; };
+    const { car, client } = connect({ sim });
+    const request = client.request.bind(client);
+    client.request = (t, u, o) => request(t, u, u[0] === 0x31 ? { ...o, timeout: 30 } : o);
+    assert.equal((await car.registerBattery({ settle: 1 })).outcome, outcome === 'busy' ? 'refused' : outcome);
+    assert.equal(sent, 1, outcome);
+    assert.equal(client.allowRegistration, false);
+  }
+});
+
+test('no other module can be sent the registration', async () => {
+  const { client, transport } = connect();
+  client.allowRegistration = true;
+  await assert.rejects(client.request(0x40, F30.uds.REGISTER_BATTERY, { intent: 'register-battery' }), { kind: 'policy' });
+  assert.equal(transport.sent.length, 0);
+});
+
+test('an acknowledgement without addresses counts, as in EdiabasLib', async () => {
+  const m = manual();
+  const reply = m.client.request(0x12, [0x22, 1, 1]);
+  await m.tick();
+  m.transport.onData(F30.hsfz.encode(2, new Uint8Array(0)));
+  await assert.rejects(reply, { kind: 'timeout' });
 });
 
 test('keep-alive from the gateway is answered, even mid-request', async () => {
@@ -265,4 +326,125 @@ test('failures are noted for the log, without identification content', async () 
   transport.onData(F30.hsfz.encode(0x11, Buffer.from(`BMWVIN${F30.SIM_VIN}`)));
   await assert.rejects(pending, { kind: 'no-ack' });
   assert.deepEqual(notes, ['Ignored frame type 0x11, 23 bytes', '12  The car did not acknowledge the request']);
+});
+
+test('the registration sets the battery bit and no engine reset', () => {
+  const [service, start, high, low, ...selection] = F30.uds.REGISTER_BATTERY;
+  assert.deepEqual([service, start, high, low], [0x31, 0x01, 0xf0, 0x30]);
+  assert.deepEqual(selection, [0x00, 0x10, 0x00]); // second byte, bit 4: battery
+  for (let byte = 0; byte < 3; byte++) {
+    for (let bit = 0; bit < 8; bit++) {
+      if (byte === 1 && bit === 4) continue;
+      const other = [...F30.uds.REGISTER_BATTERY];
+      other[4 + byte] ^= 1 << bit; // any engine adaptation
+      assert.throws(() => F30.uds.policyCheck(other, 'register-battery', true), { kind: 'policy' });
+    }
+  }
+});
+
+test('only the guarded path can open the registration', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  const files = ['app', 'laptop', 'ios'].flatMap((dir) => fs.readdirSync(path.join(root, dir), { recursive: true })
+    .filter((name) => /\.(js|swift|html)$/.test(name)).map((name) => path.join(dir, name)));
+  assert.ok(files.length > 8);
+  const having = (pattern) => files.filter((file) => pattern.test(fs.readFileSync(path.join(root, file), 'utf8'))).sort();
+  assert.deepEqual(having(/allowRegistration = true/), ['app/core/car.js']);
+  assert.deepEqual(having(/REGISTER_BATTERY/), ['app/core/car.js', 'app/core/uds.js']);
+});
+
+// A car whose answer to the registration is scripted, and whose record does not follow.
+function scripted(reply, options = {}) {
+  const sim = new F30.SimCar();
+  const real = sim.answer.bind(sim);
+  sim.sent = 0;
+  sim.answer = (t, u) => { if (u[0] !== 0x31) return real(t, u); sim.sent++; return reply; };
+  return { ...connect({ sim, ...options }), sim };
+}
+
+const memory = () => { let entry = null; return { get: () => entry, set: (e) => { entry = e; } }; };
+
+test('a second registration is refused, even if the car never updates its record', async () => {
+  const { car, sim, client } = scripted([[0x71, 0x01, 0xf0, 0x30]]);
+  assert.equal((await car.registerBattery({ settle: 1 })).outcome, 'accepted');
+  assert.equal((await car.registerBattery({ settle: 1 })).outcome, 'blocked');
+  client.allowRegistration = true;
+  await assert.rejects(client.request(0x12, F30.uds.REGISTER_BATTERY, { intent: 'register-battery' }), { kind: 'policy' });
+  assert.equal(sim.sent, 1);
+});
+
+test('a reconnect does not allow a second registration', async () => {
+  for (const reply of [[[0x71, 0x01, 0xf0, 0x30]], [[0x7f, 0x31, 0x78], [0x7f, 0x31, 0x72]]]) {
+    const journal = memory();
+    await scripted(reply).car.registerBattery({ settle: 1, journal });
+    const again = scripted(reply);
+    const result = await again.car.registerBattery({ settle: 1, journal });
+    assert.equal(result.outcome, 'blocked');
+    assert.match(result.problems[0], /already sent/);
+    assert.equal(again.sim.sent, 0);
+  }
+  // After a plain no, nothing ran, so another try is allowed later.
+  const journal = memory();
+  assert.equal((await scripted([[0x7f, 0x31, 0x22]]).car.registerBattery({ settle: 1, journal })).outcome, 'refused');
+  assert.equal(journal.get(), null);
+  // A device that cannot remember does not send.
+  const forgetful = scripted([[0x71, 0x01, 0xf0, 0x30]]);
+  assert.equal((await forgetful.car.registerBattery({ settle: 1, journal: { get: () => null, set() {} } })).outcome, 'blocked');
+  assert.equal(forgetful.sim.sent, 0);
+});
+
+test('only a plain no counts as refused', async () => {
+  const later = await scripted([[0x7f, 0x31, 0x78], [0x7f, 0x31, 0x72]]).car.registerBattery({ settle: 1 });
+  assert.equal(later.outcome, 'unknown');
+  for (const event of ['gateway', 'closed']) {
+    const { car, sim, transport } = scripted([]);
+    const answer = sim.answer;
+    sim.answer = (t, u) => {
+      if (u[0] === 0x31) setImmediate(() => (event === 'closed' ? transport.onClose('cable out') : transport.onData(F30.hsfz.encode(0x43, Uint8Array.of(0xf4, 0x20)))));
+      return answer(t, u);
+    };
+    assert.equal((await car.registerBattery({ settle: 1 })).outcome, 'unknown', event);
+    assert.equal(sim.sent, 1);
+  }
+});
+
+test('the engine is checked last, and an old check is not used', async () => {
+  const { car, sim, client } = connect();
+  await car.checkRegistration();
+  assert.deepEqual(sim.requests.at(-1).uds, [0x22, 0x48, 0x07]);
+  client.allowRegistration = true;
+  await assert.rejects(client.request(0x12, F30.uds.REGISTER_BATTERY, { intent: 'register-battery', notAfter: Date.now() - 1 }), { kind: 'expired' });
+  assert.equal(registrations(sim).length, 0);
+  assert.equal(client.registrationSent, false);
+  const check = car.checkRegistration.bind(car);
+  car.checkRegistration = async (o) => ({ ...(await check(o)), engineOffAt: Date.now() - 5000 });
+  assert.equal((await car.registerBattery({ settle: 1 })).outcome, 'blocked');
+  assert.equal(registrations(sim).length, 0);
+});
+
+test('the voltage limit is 12 V', async () => {
+  for (const [volts, problems] of [[11.95, 1], [12.05, 0]]) {
+    const sim = new F30.SimCar();
+    const real = sim.dmeData.bind(sim);
+    const raw = Math.round(volts / 0.023481);
+    sim.dmeData = (did) => (did === 0x460c ? [raw >> 8, raw & 0xff] : real(did));
+    assert.equal((await connect({ sim }).car.checkRegistration()).problems.length, problems, `${volts} V`);
+  }
+});
+
+test('a disconnect drops everything still queued', async () => {
+  const { client, transport, tick } = manual(); // this car never answers by itself
+  client.allowRegistration = true;
+  const waiting = [
+    client.request(0x12, [0x22, 0xf1, 0x50]),
+    client.request(0x12, F30.uds.REGISTER_BATTERY, { intent: 'register-battery' }),
+  ];
+  await tick();
+  assert.equal(transport.sent.length, 1);
+  client.close();
+  await Promise.all(waiting.map((reply) => assert.rejects(reply, { kind: 'closed' })));
+  await tick();
+  assert.equal(transport.sent.length, 1);
+  assert.equal(client.registrationSent, false);
 });

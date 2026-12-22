@@ -2,7 +2,7 @@
   const F30 = window.F30;
   const $ = (id) => document.getElementById(id);
 
-  const state = { car: null, client: null, demo: false, tab: 'battery', vin: null, variant: null, log: [], live: false, liveLogged: false, scanning: false, modules: null };
+  const state = { car: null, client: null, demo: false, tab: 'battery', vin: null, variant: null, log: [], registration: { busy: false, sent: false, nodes: [] }, live: false, liveLogged: false, scanning: false, modules: null };
 
   // ---- small helpers -------------------------------------------------------
 
@@ -139,17 +139,17 @@
     showError('');
     const buttons = $('connect').querySelectorAll('button');
     buttons.forEach((b) => { b.disabled = true; });
-    Object.assign(state, { demo, vin: null, variant: null }); // nothing carried over from the last car
+    Object.assign(state, { demo, vin: null, variant: null, registration: newRegistration() }); // nothing carried over from the last car
     $('status').textContent = 'Connecting…';
     addToLog(`--- ${new Date().toDateString()}, ${demo ? 'simulated car' : `connecting to ${$('host').value.trim()}`}, ${F30.link.isPhone ? 'iPhone' : 'laptop'} ---`);
-    let transport = null;
+    let client = null;
     try {
-      transport = await makeTransport();
-      attach(transport, demo);
+      attach(await makeTransport(), demo);
+      client = state.client;
       await enter();
     } catch (error) {
-      if (transport) transport.close();
       leave(error.message);
+      if (client) client.close();
     } finally {
       buttons.forEach((b) => { b.disabled = false; });
     }
@@ -169,7 +169,7 @@
   $('disconnect').addEventListener('click', () => {
     const client = state.client;
     leave('');
-    if (client) client.transport.close();
+    if (client) client.close();
   });
 
   $('find').addEventListener('click', async () => {
@@ -236,8 +236,7 @@
         row('Deeply discharged', detection.ok && detection.active ? (detection.deepDischarged ? 'Yes' : 'No') : null)),
       history.ok ? el('p', { class: 'note', textContent: 'Check the odometer against your dashboard. If it matches, this data is being read correctly.' }) : null);
 
-    const register = card('Register a new battery',
-      el('p', { textContent: 'Not available yet. The same command can also erase engine adaptations, so it stays locked until the exact message is confirmed for this car.' }));
+    const register = newBatteryCard(health);
 
     const known = F30.dme.KNOWN_VARIANTS.includes(state.variant);
     view.replaceChildren(
@@ -252,11 +251,94 @@
       register);
   }
 
+  // ---- new battery ---------------------------------------------------------
+
+  const OUTCOMES = {
+    verified: ['Done. The car now lists a new battery at the current mileage.', 'good'],
+    accepted: ['The car accepted the command, but its record has not changed yet. Do not send it again. Switch the ignition off, wait five minutes, reconnect and look at \u201cLast battery registered at\u201d.', 'warn'],
+    refused: ['The car refused, and its record has not changed. A workshop can register the battery instead.', 'bad'],
+    unknown: ['No clear answer came back, so the battery may or may not be registered. Do not send it again. Reconnect and look at \u201cLast battery registered at\u201d.', 'warn'],
+  };
+
+  // Survives a reconnect and an app restart. The simulated car has none.
+  const journal = {
+    get: () => { try { return JSON.parse(store.get('battery-registration')); } catch { return null; } },
+    set: (entry) => store.set('battery-registration', JSON.stringify(entry)),
+  };
+
+  // The card is redrawn on Refresh and on a tab change, so its state lives outside it.
+  const newRegistration = () => ({ busy: false, sent: false, nodes: [] });
+  let batteryCard = null;
+
+  function paintRegistration() {
+    if (!batteryCard) return;
+    const { busy, sent, nodes } = state.registration;
+    batteryCard.button.disabled = busy || sent;
+    batteryCard.status.replaceChildren(...nodes);
+  }
+
+  async function registerBattery(size) {
+    const car = state.car;
+    const mine = state.registration;
+    if (!car || mine.busy || mine.sent) return;
+    const show = (...nodes) => {
+      mine.nodes = nodes;
+      paintRegistration();
+      // Below the tab bar on a phone, and it may say not to try again.
+      if (nodes.length && mine === state.registration) batteryCard.status.scrollIntoView({ block: 'center' });
+    };
+    const blocked = (start, problems) => show(el('p', { class: 'warn', textContent: `${start} ${problems.join(' ')}` }),
+      askClaude(() => askText('Explain what this means and what to do first.', `Battery registration is blocked: ${problems.join(' ')}`)));
+    const scan = ['A fault scan is running. Stop it on the Faults page first.'];
+    const options = { journal: state.demo ? undefined : journal };
+    mine.busy = true;
+    try {
+      if (state.scanning) return blocked('Not possible now.', scan);
+      show(el('p', { class: 'note', textContent: 'Checking the car. Nothing is sent yet\u2026' }));
+      const { problems, record } = await car.checkRegistration(options);
+      if (state.car !== car) return;
+      if (problems.length) return blocked('Not possible now.', problems);
+      const yes = await confirmAction('Did you fit a new battery?',
+        `Continue only if a new battery is in the car, it is ${size} and the same type as the old one, and your dashboard shows about ${distance(record.odometer)}. This cannot be undone. This app has not registered a battery on a real car yet.`,
+        'Yes, register it');
+      if (!yes || state.car !== car) return show();
+      if (state.scanning) return blocked('Not sent.', scan);
+      show(el('p', { class: 'note', textContent: 'Registering. Leave the ignition on and the engine off\u2026' }));
+      mine.sent = true; // until it is certain that nothing went out
+      const result = await car.registerBattery(options);
+      mine.sent = result.outcome !== 'blocked';
+      note(`Battery registration: ${result.outcome}`);
+      if (result.outcome === 'blocked') return blocked('Not sent.', result.problems);
+      const [text, tone] = OUTCOMES[result.outcome];
+      const message = `${text}${result.why ? ` (${result.why})` : ''}`;
+      if (state.car !== car) return showError(message);
+      show(el('p', { class: tone, textContent: message }),
+        askClaude(() => askText('I just registered a new battery. Tell me if it worked and what to do next.', `The app says: ${message}`)));
+    } finally {
+      mine.busy = false;
+      paintRegistration();
+    }
+  }
+
+  function newBatteryCard(health) {
+    const size = health.ok ? `${health.capacityAh} Ah` : 'the same size';
+    batteryCard = {
+      status: el('div', { role: 'status' }),
+      button: el('button', { textContent: 'Register a new battery', onclick: () => run(() => registerBattery(size)) }),
+    };
+    paintRegistration();
+    return card('New battery',
+      el('p', { textContent: `Only after a new battery has been fitted. This tells the car, so that it charges the new one correctly. Buy ${size}${health.ok ? ', which is what the car expects,' : ''} and the same type as the old one (AGM or not, see its label).` }),
+      el('p', { class: 'note', textContent: 'A different size or type also needs coding, which this app cannot do.' }),
+      batteryCard.button, batteryCard.status);
+  }
+
   // ---- faults --------------------------------------------------------------
 
-  function confirmClear(module) {
-    $('confirm-title').textContent = `Clear codes in ${module.name}?`;
-    $('confirm-text').textContent = 'Save or screenshot the codes first, because clearing cannot be undone. Codes whose cause is still there will come back. Clearing the engine computer also resets emissions readiness.';
+  function confirmAction(title, text, yes) {
+    $('confirm-title').textContent = title;
+    $('confirm-text').textContent = text;
+    $('confirm-yes').textContent = yes;
     const dialog = $('confirm');
     return new Promise((resolve) => {
       $('confirm-yes').onclick = () => dialog.close('yes');
@@ -266,6 +348,10 @@
       dialog.showModal();
     });
   }
+
+  const confirmClear = (module) => confirmAction(`Clear codes in ${module.name}?`,
+    'Save or screenshot the codes first, because clearing cannot be undone. Codes whose cause is still there will come back. Clearing the engine computer also resets emissions readiness.',
+    'Clear codes');
 
   async function clearModule(module) {
     if (!(await confirmClear(module))) return;

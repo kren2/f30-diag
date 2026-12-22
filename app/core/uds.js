@@ -25,15 +25,16 @@
     constructor(kind, message, extra) {
       super(message);
       this.name = 'DiagError';
-      this.kind = kind; // policy | closed | gateway | no-ack | timeout | negative | malformed
+      this.kind = kind; // policy | expired | closed | gateway | no-ack | timeout | negative | malformed
       Object.assign(this, extra);
     }
   }
 
   const CLEAR_FAULTS = [0x14, 0xff, 0xff, 0xff];
 
-  // INFERRED, NOT CONFIRMED. See docs/PROTOCOL.md, "Battery registration".
-  // Routine F030 also resets engine adaptations, chosen by these same three bytes.
+  // Sets the battery bit and nothing else. Not yet tried on a car. See docs/PROTOCOL.md,
+  // "Battery registration". Routine F030 also resets engine adaptations, chosen by these
+  // same three bytes, so nothing but this exact message may ever be sent to it.
   const REGISTER_BATTERY = [0x31, 0x01, 0xf0, 0x30, 0x00, 0x10, 0x00];
 
   const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -54,7 +55,8 @@
     constructor(transport, options = {}) {
       this.transport = transport;
       this.tester = options.tester ?? 0xf4;
-      this.allowRegistration = options.allowRegistration === true;
+      this.allowRegistration = false; // opened by Car.registerBattery() for one message, after its checks
+      this.registrationSent = false; // never reset: one registration per connection, whatever came back
       this.log = options.log || (() => {});
       this.note = options.note || (() => {}); // failures, in words, for the shared log
       this.timing = { ack: 5000, response: 2000, pending: 10000, pendingMax: 60000, probe: 800, busyWait: 200, ...options.timing };
@@ -89,10 +91,17 @@
     }
 
     async _exchange(target, uds, options) {
-      policyCheck(uds, options.intent, this.allowRegistration);
+      policyCheck(uds, options.intent, this.allowRegistration && target === 0x12);
       if (this.closed) throw new DiagError('closed', 'Not connected to the car');
+      if (options.notAfter !== undefined && Date.now() > options.notAfter) {
+        throw new DiagError('expired', 'The checks took too long. Nothing was sent, try again.');
+      }
+      if (uds[0] === 0x31) {
+        if (this.registrationSent) throw new DiagError('policy', 'Blocked: the registration was already sent once');
+        this.registrationSent = true;
+      }
       const reply = new Promise((resolve, reject) => {
-        this.waiter = { target, uds, resolve, reject, acked: false, timer: null, started: Date.now(), timeout: options.timeout };
+        this.waiter = { target, uds, resolve, reject, acked: false, pending: false, timer: null, started: Date.now(), timeout: options.timeout };
       });
       reply.catch(() => {});
       const waiter = this.waiter;
@@ -138,6 +147,11 @@
       if (this.onClosed) this.onClosed(reason);
     }
 
+    // For the user's own disconnect: nothing still queued may go out afterwards.
+    close() {
+      this._drop('Disconnected');
+    }
+
     _drop(reason) {
       this._onClose(reason);
       if (this.transport.close) this.transport.close();
@@ -170,7 +184,8 @@
         return;
       }
       if (control === CONTROL.ACK) {
-        if (payload[1] === waiter.target && !waiter.acked) {
+        // Some gateways echo only the header. EdiabasLib accepts that as well.
+        if ((payload.length < 2 || payload[1] === waiter.target) && !waiter.acked) {
           waiter.acked = true;
           this.hasAcked.add(waiter.target);
           this._arm(waiter.timeout ?? this.timing.response, 'timeout', 'The module did not answer');
@@ -193,12 +208,13 @@
         const nrc = uds[2];
         if (nrc === 0x78) {
           waiter.acked = true;
+          waiter.pending = true;
           const left = this.timing.pendingMax - (Date.now() - waiter.started);
           this._arm(Math.max(0, Math.min(this.timing.pending, left)), 'timeout', 'The module kept asking for more time');
           return;
         }
         const code = (nrc ?? 0).toString(16).padStart(2, '0').toUpperCase();
-        this._settle(waiter, 'reject', new DiagError('negative', `Module refused: ${NRC[nrc] || 'unknown reason'} (0x${code})`, { nrc }));
+        this._settle(waiter, 'reject', new DiagError('negative', `Module refused: ${NRC[nrc] || 'unknown reason'} (0x${code})`, { nrc, pending: waiter.pending }));
         return;
       }
       // Drop late replies that belong to an earlier, timed-out request.

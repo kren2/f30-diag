@@ -57,8 +57,16 @@
     await bridge.ready();
     if (active) await disconnect();
     const transport = {
-      send: (bytes) => bridge.call('send', { data: toBase64(bytes) }),
-      close: () => { if (active === transport) active = null; return bridge.call('close').catch(() => {}); },
+      // An old transport must never write to, or close, a newer connection.
+      send: async (bytes) => {
+        if (active !== transport) throw new Error('Not connected');
+        return bridge.call('send', { data: toBase64(bytes) });
+      },
+      close: async () => {
+        if (active !== transport) return;
+        active = null;
+        await bridge.call('close').catch(() => {});
+      },
       onData() {},
       onClose() {},
     };
