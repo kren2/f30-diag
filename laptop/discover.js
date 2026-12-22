@@ -15,6 +15,14 @@ function localTargets() {
     .map((a) => ({ bind: a.address, to: broadcastOf(a.address, a.netmask) }));
 }
 
+// With Wi-Fi on, macOS sends 169.254.x.x to Wi-Fi unless the connection is tied to
+// the adapter the car is on. Returns that adapter's own address.
+function localAddressFor(host, interfaces = os.networkInterfaces()) {
+  const match = Object.values(interfaces).flat().find((a) => a.family === 'IPv4' && !a.internal &&
+    broadcastOf(host, a.netmask) === broadcastOf(a.address, a.netmask));
+  return match ? match.address : undefined;
+}
+
 async function discover({ targets = localTargets(), port = 6811, waitMs = 2500 } = {}) {
   const found = new Map();
   await Promise.all(targets.map(({ bind, to }) => new Promise((resolve) => {
@@ -29,7 +37,7 @@ async function discover({ targets = localTargets(), port = 6811, waitMs = 2500 }
     socket.on('message', (message, from) => {
       const ident = message.length > 6 && message[5] === F30.hsfz.CONTROL.IDENT
         ? F30.hsfz.parseIdent(message.subarray(6).toString('latin1')) : null;
-      if (ident) found.set(from.address, { address: from.address, ...ident });
+      if (ident) found.set(from.address, { address: from.address, via: bind, ...ident });
     });
     socket.bind(0, bind, () => {
       socket.setBroadcast(true);
@@ -41,4 +49,4 @@ async function discover({ targets = localTargets(), port = 6811, waitMs = 2500 }
   return [...found.values()];
 }
 
-module.exports = { discover, broadcastOf };
+module.exports = { discover, broadcastOf, localAddressFor };

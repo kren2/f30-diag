@@ -32,12 +32,14 @@
       </div>
     </form>
     <p id="connect-error" class="error" role="alert" hidden></p>
+    <div id="connect-ask"></div>
     <div id="find-area">
       <button id="find">Find the car’s address</button>
       <ul id="found" class="list" aria-live="polite"></ul>
     </div>
     <p id="phone-hint" class="note" hidden>Find the address once with the laptop app, then enter it here. This phone remembers it.</p>
     <button id="demo" class="quiet">Try it with a simulated car</button>
+    <div><button id="last-log" class="quiet" hidden></button> <span id="last-log-note" class="note" role="status"></span></div>
   </section>
 
   <section id="view-battery" class="view" hidden></section>

@@ -4,7 +4,8 @@ const http = require('node:http');
 const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
-const { discover } = require('./discover.js');
+const os = require('node:os');
+const { discover, localAddressFor } = require('./discover.js');
 const { startSim } = require('./sim-server.js');
 
 const APP = path.join(__dirname, '..', 'app');
@@ -20,6 +21,7 @@ function isLocalAddress(host) {
 function createServer({ carPort = 6801, find = discover } = {}) {
   let socket = null;
   let events = null;
+  const seenVia = new Map(); // car address -> our adapter that found it
 
   const emit = (event) => { if (events) events.write(`data: ${JSON.stringify(event)}\n\n`); };
 
@@ -31,7 +33,7 @@ function createServer({ carPort = 6801, find = discover } = {}) {
 
   const connect = (host) => new Promise((resolve, reject) => {
     drop();
-    const next = net.createConnection({ host, port: carPort });
+    const next = net.createConnection({ host, port: carPort, localAddress: seenVia.get(host) || localAddressFor(host) });
     const timer = setTimeout(() => next.destroy(new Error('No answer at this address')), 5000);
     next.setNoDelay(true);
     next.once('connect', () => { clearTimeout(timer); socket = next; resolve(); });
@@ -58,7 +60,11 @@ function createServer({ carPort = 6801, find = discover } = {}) {
       socket.write(Buffer.from(data, 'base64'));
     },
     close: async () => drop(),
-    discover: async () => find(),
+    discover: async () => {
+      const cars = await find();
+      cars.forEach((car) => seenVia.set(car.address, car.via));
+      return cars;
+    },
   };
 
   const readBody = async (request) => {
@@ -110,14 +116,24 @@ function createServer({ carPort = 6801, find = discover } = {}) {
   });
 }
 
-module.exports = { createServer, isLocalAddress };
+// Discovery, plus the most likely reason when nothing answers.
+async function findCar(search = discover, interfaces = os.networkInterfaces()) {
+  const cars = await search();
+  const linked = Object.values(interfaces).flat().some((a) => a.family === 'IPv4' && a.address.startsWith('169.254.'));
+  if (!cars.length && !linked) {
+    throw new Error('This computer’s Ethernet adapter has no address yet. Check that the adapter and cable are plugged in and the ignition is on, wait a minute, then try again.');
+  }
+  return cars;
+}
+
+module.exports = { createServer, isLocalAddress, findCar };
 
 if (require.main === module) {
   const port = Number(process.env.PORT) || 8630;
   const demo = process.argv.includes('--demo');
   (async () => {
     if (demo) await startSim();
-    const find = demo ? () => discover({ targets: [{ bind: '127.0.0.1', to: '127.0.0.1' }], waitMs: 500 }) : discover;
+    const find = demo ? () => discover({ targets: [{ bind: '127.0.0.1', to: '127.0.0.1' }], waitMs: 500 }) : () => findCar();
     const server = createServer({ find });
     server.on('error', (error) => { console.error(error.message); process.exit(1); });
     server.listen(port, '127.0.0.1', () => {

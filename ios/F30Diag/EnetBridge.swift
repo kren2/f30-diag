@@ -77,8 +77,16 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
             MainActor.assumeIsolated { self?.stateChanged(state, of: next) }
         }
 
+        next.viabilityUpdateHandler = { [weak self] viable in
+            MainActor.assumeIsolated {
+                guard let self, !viable, self.pendingConnect == nil else { return }
+                self.lost(next, reason: "The connection to the car dropped. Check the cable and the adapter.")
+            }
+        }
+
+        // Long enough to answer the local network question on first use.
         let timeout = Task { [weak self] in
-            try await Task.sleep(for: .seconds(8))
+            try await Task.sleep(for: .seconds(15))
             self?.connectTimedOut(next)
         }
         defer { timeout.cancel() }
@@ -117,6 +125,8 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
         switch state {
         case .ready:
             finishConnect(.success(()))
+        case .waiting(.posix(.ECONNREFUSED)):
+            lost(candidate, reason: "Something else is using this address, not the car. Find the address again with the laptop.")
         case .failed(let error):
             lost(candidate, reason: error.localizedDescription)
         default:
@@ -162,6 +172,7 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
     private func close() {
         finishConnect(.failure(BridgeError("Cancelled")))
         connection?.stateUpdateHandler = nil
+        connection?.viabilityUpdateHandler = nil
         connection?.cancel()
         connection = nil
         UIApplication.shared.isIdleTimerDisabled = false
@@ -172,6 +183,12 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
     private func share(_ text: String) {
         let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
         webView?.window?.rootViewController?.present(sheet, animated: true)
+    }
+
+    // iOS can end the page's process in the background, which leaves a blank screen.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        close()
+        webView.reload()
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {

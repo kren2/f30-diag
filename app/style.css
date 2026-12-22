@@ -58,6 +58,8 @@ dd.none { font-weight: 400; color: var(--muted); }
 .list button { width: 100%; text-align: left; }
 .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-weight: 600; }
 .fault-state { font-size: 15px; }
+.ask { margin: 12px 0; }
+.ask .note { display: block; margin-top: 6px; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
 progress { width: 100%; accent-color: var(--accent); }
 pre { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }

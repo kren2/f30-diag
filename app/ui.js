@@ -2,7 +2,7 @@
   const F30 = window.F30;
   const $ = (id) => document.getElementById(id);
 
-  const state = { car: null, client: null, demo: false, tab: 'battery', vin: null, variant: null, log: [], live: false, scanning: false, modules: null };
+  const state = { car: null, client: null, demo: false, tab: 'battery', vin: null, variant: null, log: [], live: false, liveLogged: false, scanning: false, modules: null };
 
   // ---- small helpers -------------------------------------------------------
 
@@ -36,23 +36,73 @@
   function showError(message) {
     $('connect-error').textContent = message || '';
     $('connect-error').hidden = !message;
+    $('connect-ask').replaceChildren(message ? askClaude(() => askText(
+      'Help me get the app connected. Tell me what to check first, one step at a time.',
+      `The app says: ${message}`)) : '');
   }
+
+  // ---- asking Claude -------------------------------------------------------
+
+  // A ready-written question. The user sends it, the app never does.
+  function askText(question, details) {
+    return [
+      'I am new to cars. I am using a diagnostic app on my BMW F30 with the B46/B48 engine, over an ENET cable.',
+      question,
+      ...(state.demo ? ['', 'Note: this came from the app\u2019s simulated car, so the values are invented.'] : []),
+      '', details, '',
+      variantLine(),
+      'Latest messages between the app and the car (VIN left out):',
+      ...state.log.slice(-300),
+    ].join('\n');
+  }
+
+  function askClaude(text) {
+    const status = el('span', { class: 'note', role: 'status' });
+    return el('div', { class: 'ask' }, el('button', {
+      textContent: 'Ask Claude about this',
+      onclick: async () => {
+        try {
+          await sendText(text());
+          status.textContent = F30.link.share
+            ? 'Pick Claude, or Copy and paste it into a chat.'
+            : 'Copied. Paste it into a chat with Claude.';
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      },
+    }), status);
+  }
+
+  async function sendText(text) {
+    if (F30.link.share) return F30.link.share(text);
+    return navigator.clipboard.writeText(text);
+  }
+
+  const EXPLAIN = 'Explain in plain language what this means, how urgent it is, whether it is safe to drive, and what to do first.';
 
   // ---- connection ----------------------------------------------------------
 
+  function addToLog(line) {
+    state.log.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
+    if (state.log.length > 4000) state.log.splice(0, 1000);
+  }
+  const note = (text) => addToLog(`! ${text}`);
+
+  const LIVE_DIDS = new Set(F30.dme.LIVE.map((item) => item.did));
+
   function log(direction, address, bytes) {
-    const time = new Date().toTimeString().slice(0, 8);
+    // One round of live values is enough. The rest would push out everything else.
+    if (state.liveLogged && LIVE_DIDS.has((bytes[1] << 8) | bytes[2])) return;
     const module = address.toString(16).padStart(2, '0').toUpperCase();
     let hex = F30.toHex(bytes);
     if (hex.startsWith('62 F1 90')) hex = '62 F1 90 (VIN hidden)';
-    state.log.push(`${time} ${direction === 'tx' ? '>' : '<'} ${module}  ${hex}`);
-    if (state.log.length > 2000) state.log.splice(0, 500);
+    addToLog(`${direction === 'tx' ? '>' : '<'} ${module}  ${hex}`);
   }
 
   function attach(transport, demo) {
-    const client = new F30.uds.UdsClient(transport, { log });
+    const client = new F30.uds.UdsClient(transport, { log, note });
     client.onClosed = (reason) => { if (state.client === client) leave(reason || 'The connection to the car was lost'); };
-    Object.assign(state, { client, car: new F30.Car(client), demo, modules: null, scanning: false, live: false, log: [] });
+    Object.assign(state, { client, car: new F30.Car(client), demo, modules: null, scanning: false, live: false, liveLogged: false });
   }
 
   async function enter() {
@@ -72,7 +122,11 @@
   }
 
   function leave(message) {
-    Object.assign(state, { car: null, client: null, live: false, scanning: false });
+    Object.assign(state, { car: null, client: null, live: false, liveLogged: false, scanning: false });
+    if ($('confirm').open) $('confirm').close('no');
+    if (message) note(message);
+    $('last-log').hidden = !state.log.length;
+    $('last-log-note').textContent = '';
     document.querySelectorAll('.view').forEach((view) => { view.hidden = true; view.replaceChildren(); });
     $('tabs').hidden = true;
     $('disconnect').hidden = true;
@@ -85,7 +139,9 @@
     showError('');
     const buttons = $('connect').querySelectorAll('button');
     buttons.forEach((b) => { b.disabled = true; });
+    Object.assign(state, { demo, vin: null, variant: null }); // nothing carried over from the last car
     $('status').textContent = 'Connecting…';
+    addToLog(`--- ${new Date().toDateString()}, ${demo ? 'simulated car' : `connecting to ${$('host').value.trim()}`}, ${F30.link.isPhone ? 'iPhone' : 'laptop'} ---`);
     let transport = null;
     try {
       transport = await makeTransport();
@@ -101,7 +157,8 @@
 
   $('connect-form').addEventListener('submit', (event) => {
     event.preventDefault();
-    const host = $('host').value.trim();
+    const host = $('host').value.trim().replaceAll(',', '.'); // some number pads only have a comma
+    $('host').value = host;
     if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return showError('Enter an address like 169.254.10.20');
     store.set('host', host);
     return open(() => F30.link.connect(host), false);
@@ -188,7 +245,11 @@
       el('div', { class: 'toolbar' },
         el('button', { textContent: 'Refresh', onclick: () => run(showBattery) }),
         el('button', { class: 'quiet', textContent: useMiles() ? 'Show km' : 'Show miles', onclick: () => { store.set('units', useMiles() ? 'km' : 'mi'); run(showBattery); } })),
-      summary, sensor, past, register);
+      summary, sensor, past,
+      askClaude(() => askText(`These are my battery readings. ${EXPLAIN} Say so if a reading looks wrong or is missing.`,
+        [summary, sensor, past].flatMap((c) => Array.from(c.querySelectorAll('dl > div'), (r) => `${r.children[0].textContent}: ${r.children[1].textContent}`))
+          .concat(voltage.ok ? `System voltage: ${voltage.value.toFixed(2)} V` : 'System voltage: Not available').join('\n'))),
+      register);
   }
 
   // ---- faults --------------------------------------------------------------
@@ -220,15 +281,20 @@
     if (state.car === car) drawFaults();
   }
 
+  const faultState = (fault) =>
+    `${fault.present ? 'Present now' : fault.confirmed ? 'Stored, not present now' : 'Pending, not confirmed'}${fault.warningLight ? ', warning light on' : ''}`;
+
   function faultCard(module) {
     const title = `${module.name}`;
+    const details = () => [`Module: ${module.name}`, ...(module.error ? [`The app says: ${module.error}`] : []),
+      ...(module.faults || []).map((fault) => `Fault code ${fault.code}: ${faultState(fault)}${fault.text ? ` (${fault.text})` : ''}`)].join('\n');
     const items = (module.faults || []).map((fault) => el('li', {},
       el('div', {}, el('span', { class: 'code', textContent: fault.code }), fault.text ? `  ${fault.text}` : ''),
-      el('div', { class: `fault-state ${fault.present ? 'bad' : 'note'}`, textContent:
-        `${fault.present ? 'Present now' : fault.confirmed ? 'Stored, not present now' : 'Pending, not confirmed'}${fault.warningLight ? ', warning light on' : ''}` })));
+      el('div', { class: `fault-state ${fault.present ? 'bad' : 'note'}`, textContent: faultState(fault) })));
     return card(title,
       module.error ? el('p', { class: 'error', textContent: module.error }) : null,
       items.length ? el('ul', { class: 'list' }, ...items) : null,
+      askClaude(() => askText(EXPLAIN, details())),
       items.length ? el('button', { class: 'danger', textContent: 'Clear codes', onclick: () => run(() => clearModule(module)) }) : null);
   }
 
@@ -280,10 +346,11 @@
         if (state.car !== car || state.tab !== 'live') break;
         view.replaceChildren(card('Live values', el('dl', {}, ...values.map(({ item, ok, value }) =>
           row(item.label, ok ? `${value.toFixed(item.digits)} ${item.unit}` : null)))));
+        state.liveLogged = true;
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
     } finally {
-      if (state.car === car) state.live = false;
+      if (state.car === car) Object.assign(state, { live: false, liveLogged: false });
     }
   }
 
@@ -293,21 +360,28 @@
 
   // ---- log -----------------------------------------------------------------
 
+  const variantLine = () => 'Engine computer variant: ' + (!state.variant ? 'not reported'
+    : `${state.variant} (${F30.dme.KNOWN_VARIANTS.includes(state.variant) ? 'matches' : 'not matched to'} dme_bx8)`);
+  const logText = () => [variantLine(), ...state.log].join('\n');
+  const logButton = F30.link.share ? 'Share log' : 'Copy log';
+
+  async function sendLog(status) {
+    await sendText(logText());
+    if (!F30.link.share) status.textContent = 'Copied';
+  }
+
+  // A failed connection is when the log matters most, so offer it there too.
+  $('last-log').textContent = logButton;
+  $('last-log').addEventListener('click', () => sendLog($('last-log-note')).catch((error) => showError(error.message)));
+
   function showLog() {
-    const text = [`Engine computer variant: ${state.variant || 'not reported'}${F30.dme.KNOWN_VARIANTS.includes(state.variant) ? ' (matches dme_bx8)' : ''}`, ...state.log].join('\n');
     const copied = el('span', { class: 'note', role: 'status' });
-    const copy = async () => {
-      if (F30.link.share) return F30.link.share(text);
-      await navigator.clipboard.writeText(text);
-      copied.textContent = 'Copied';
-      return undefined;
-    };
     $('view-log').replaceChildren(
       el('p', { class: 'note', textContent: 'Every message exchanged with the car, with the VIN left out. Share this when a value looks wrong.' }),
       el('div', { class: 'toolbar' },
-        el('button', { textContent: F30.link.share ? 'Share log' : 'Copy log', onclick: () => run(copy) }),
+        el('button', { textContent: logButton, onclick: () => run(() => sendLog(copied)) }),
         el('button', { class: 'quiet', textContent: 'Refresh', onclick: showLog }), copied),
-      card(null, el('pre', { textContent: text })));
+      card(null, el('pre', { textContent: logText() })));
   }
 
   // ---- tabs ----------------------------------------------------------------
@@ -318,7 +392,9 @@
       await task();
     } catch (error) {
       if (error.kind !== 'closed' && state.car) {
-        $(`view-${state.tab}`).replaceChildren(el('p', { class: 'error', role: 'alert', textContent: error.message }));
+        $(`view-${state.tab}`).replaceChildren(
+          el('p', { class: 'error', role: 'alert', textContent: error.message }),
+          askClaude(() => askText(EXPLAIN, `The app says: ${error.message}`)));
       }
     }
   }

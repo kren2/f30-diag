@@ -90,8 +90,10 @@
   const CONDITION = ['ok', 'check', 'replace', null];
 
   function decodeBze(b) {
-    if (b.length !== 24) return bad(`expected 24 bytes, got ${b.length}`);
+    // The ECU file lists more fields after these, so longer replies are normal.
+    if (b.length < 24) return bad(`reply too short (${b.length} bytes)`);
     const active = (b[23] & 0x10) !== 0;
+    if (active && b[0] > 130) return bad('usable capacity out of range');
     return {
       ok: true,
       active,

@@ -56,10 +56,12 @@
       this.tester = options.tester ?? 0xf4;
       this.allowRegistration = options.allowRegistration === true;
       this.log = options.log || (() => {});
-      this.timing = { ack: 3000, response: 2000, pending: 10000, pendingMax: 60000, probe: 800, busyWait: 200, ...options.timing };
+      this.note = options.note || (() => {}); // failures, in words, for the shared log
+      this.timing = { ack: 5000, response: 2000, pending: 10000, pendingMax: 60000, probe: 800, busyWait: 200, ...options.timing };
       this.parser = new F30.hsfz.FrameParser();
       this.queue = Promise.resolve();
       this.waiter = null;
+      this.hasAcked = new Set();
       this.closed = false;
       transport.onData = (chunk) => this._onData(chunk);
       transport.onClose = (reason) => this._onClose(reason);
@@ -79,7 +81,8 @@
         } catch (error) {
           // Only reads are repeated. A write is never sent twice.
           const isRead = uds[0] === 0x22 || uds[0] === 0x19;
-          if (error.nrc !== 0x21 || !isRead || attempt >= 3) throw error;
+          const again = error.nrc === 0x21 || error.control === 0xff;
+          if (!again || !isRead || attempt >= 3) throw error;
           await sleep(this.timing.busyWait);
         }
       }
@@ -107,13 +110,22 @@
     _arm(ms, kind, message) {
       const waiter = this.waiter;
       clearTimeout(waiter.timer);
-      waiter.timer = setTimeout(() => this._settle(waiter, 'reject', new DiagError(kind, message)), ms);
+      waiter.timer = setTimeout(() => {
+        // The gateway acknowledges on behalf of a module. If it did so before and
+        // is silent now, the link is gone: cable out, or the car went to sleep.
+        if (kind === 'no-ack' && this.hasAcked.has(waiter.target)) {
+          this._drop('The car stopped answering. Check that the ignition is still on and the cable is in.');
+        } else {
+          this._settle(waiter, 'reject', new DiagError(kind, message));
+        }
+      }, ms);
     }
 
     _settle(waiter, how, value) {
       if (this.waiter !== waiter) return;
       clearTimeout(waiter.timer);
       this.waiter = null;
+      if (how === 'reject') this.note(`${F30.toHex([waiter.target])}  ${value.message}`);
       waiter[how](value);
     }
 
@@ -126,13 +138,17 @@
       if (this.onClosed) this.onClosed(reason);
     }
 
+    _drop(reason) {
+      this._onClose(reason);
+      if (this.transport.close) this.transport.close();
+    }
+
     _onData(chunk) {
       let frames;
       try {
         frames = this.parser.push(chunk);
       } catch (error) {
-        this._onClose(error.message);
-        if (this.transport.close) this.transport.close();
+        this._drop(error.message);
         return;
       }
       frames.forEach((frame) => this._onFrame(frame));
@@ -156,11 +172,17 @@
       if (control === CONTROL.ACK) {
         if (payload[1] === waiter.target && !waiter.acked) {
           waiter.acked = true;
+          this.hasAcked.add(waiter.target);
           this._arm(waiter.timeout ?? this.timing.response, 'timeout', 'The module did not answer');
         }
         return;
       }
-      if (control !== CONTROL.DIAG || payload[0] !== waiter.target || payload[1] !== this.tester) return;
+      if (control !== CONTROL.DIAG) {
+        // Content left out: identification frames carry the VIN.
+        this.note(`Ignored frame type 0x${control.toString(16)}, ${payload.length} bytes`);
+        return;
+      }
+      if (payload[0] !== waiter.target || payload[1] !== this.tester) return;
       this._onReply(waiter, payload.slice(2));
     }
 

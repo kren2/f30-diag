@@ -2,9 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const F30 = require('../app/core/index.js');
-const { createServer, isLocalAddress } = require('../laptop/server.js');
+const { createServer, isLocalAddress, findCar } = require('../laptop/server.js');
 const { startSim } = require('../laptop/sim-server.js');
-const { discover, broadcastOf } = require('../laptop/discover.js');
+const { discover, broadcastOf, localAddressFor } = require('../laptop/discover.js');
 
 async function setup(t) {
   const sim = await startSim({ tcpPort: 0, udpPort: 0 });
@@ -55,7 +55,7 @@ test('full path: page bridge, TCP, simulated car, decoded battery', async (t) =>
 test('discovery finds the simulated car', async (t) => {
   const { post } = await setup(t);
   const { result } = await (await post('discover')).json();
-  assert.deepEqual(result, [{ address: '127.0.0.1', vin: F30.SIM_VIN, mac: '001A37000000' }]);
+  assert.deepEqual(result, [{ address: '127.0.0.1', via: '127.0.0.1', vin: F30.SIM_VIN, mac: '001A37000000' }]);
   assert.equal(broadcastOf('169.254.7.9', '255.255.0.0'), '169.254.255.255');
 });
 
@@ -69,4 +69,18 @@ test('other websites and remote targets are refused', async (t) => {
   assert.equal((await post('constructor')).status, 404);
   for (const host of ['169.254.1.2', '192.168.1.5', '172.20.1.1']) assert.ok(isLocalAddress(host));
   for (const host of ['172.32.0.1', 'example.com', '169.1.1.1', '']) assert.ok(!isLocalAddress(host));
+});
+
+test('the car connection is tied to the Ethernet adapter, not Wi-Fi', () => {
+  const v4 = (address, netmask, internal = false) => ({ family: 'IPv4', address, netmask, internal });
+  const mac = { lo0: [v4('127.0.0.1', '255.0.0.0', true)], en0: [v4('192.168.1.20', '255.255.255.0')], en7: [v4('169.254.7.9', '255.255.0.0')] };
+  assert.equal(localAddressFor('169.254.10.20', mac), '169.254.7.9');
+  assert.equal(localAddressFor('192.168.1.5', mac), '192.168.1.20');
+  assert.equal(localAddressFor('127.0.0.1', mac), undefined);
+});
+
+test('an adapter without an address is named as the reason', async () => {
+  const wired = { en7: [{ family: 'IPv4', address: '169.254.7.9' }] };
+  await assert.rejects(findCar(async () => [], {}), /no address yet/);
+  assert.deepEqual(await findCar(async () => [], wired), []);
 });

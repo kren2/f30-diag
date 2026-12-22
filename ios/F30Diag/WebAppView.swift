@@ -18,6 +18,8 @@ struct WebAppView: UIViewRepresentable {
         webView.navigationDelegate = bridge
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.isInspectable = true
+        webView.isOpaque = false // no white flash in dark mode while the page loads
+        webView.backgroundColor = .systemBackground
         bridge.webView = webView
 
         if let page = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "app") {

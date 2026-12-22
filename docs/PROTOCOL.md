@@ -15,6 +15,10 @@ carry source, target and the UDS message. The tester is `F4`. The gateway acknow
 request with control word 2 and echoes it. It sends an alive check (`0x12`), which the tester
 answers with `0x13`. Discovery is a UDP broadcast to port 6811, answered with MAC and VIN.
 
+As in EdiabasLib, the acknowledgement may take 5 seconds, and a read that gets control word `FF`
+(nack) is sent again. If a module was acknowledged before and no longer is, the app treats the
+connection as lost.
+
 Sources: [Scapy HSFZ layer](https://github.com/secdev/scapy/blob/master/scapy/contrib/automotive/bmw/hsfz.py),
 [EdiabasLib ENET interface](https://github.com/uholeschak/ediabaslib/blob/master/EdiabasLib/EdiabasLib/EdInterfaceEnet.cs).
 No code was copied from either.
@@ -32,7 +36,7 @@ It covers MEVD17.2.3 and DME 8.x, the two families used on this engine. All valu
 | `402B` | Battery sensor: temperature, voltage, current | Voltage confirmed by a second project, the rest derived. Cross-checked with `460C` and `4606` |
 | `4023` | Byte 0 capacity, 1 health (byte − 128), 11 start limit, 17–22 charge today and 5 days back | Health and today's charge confirmed by a second project, the rest derived |
 | `4022` | Words 0–1 charge totals, 12 odometer, 18–19 last two registrations (× 10 km) | Derived, check the odometer |
-| `403B` | Usable capacity by month, replacement count, condition flags | Derived. Flag bits documented in the `mevd1725` and `DME8FF_L` listings |
+| `403B` | Usable capacity by month, replacement count, condition flags | Derived. Flag bits documented in the `mevd1725` and `DME8FF_L` listings. More fields follow the 24 bytes used here, so longer replies are accepted |
 | `F150` | Variant index of the module. `0F 1D 20`, `22`, `24` and `26` mean `dme_bx8` applies | From a second project. The app warns on any other value |
 
 `4001` is described in the listing as battery charge, but its internal name is `dfmonitor`,

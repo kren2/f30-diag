@@ -9,14 +9,12 @@ trusting any number.
 
 ## Status
 
-- Done and tested on Windows with the simulated car: protocol, decoding, screens, laptop mode.
-- Written but **never compiled**: everything in `ios`. It was made on a PC without Xcode, so
-  the first build may need small fixes. If the project file does not open, create a new iOS
-  App project named F30Diag, add the three Swift files, add the `app` folder as a folder
-  reference (not a group), and set "Privacy - Local Network Usage Description" in Info.
+- Tested with a simulated car, on Mac and in the iPhone simulator: protocol, decoding, screens,
+  laptop mode, lost connections.
+- The iPhone app builds with Xcode 27.3 and is signed with a personal team.
 - Not done: any test on a real car, and battery registration.
 
-Next step on the Mac: build `ios/F30Diag.xcodeproj` and try the simulated car on the iPhone.
+Next step: the first connection to the car, below.
 
 ## What it does
 
@@ -28,6 +26,9 @@ Next step on the Mac: build `ios/F30Diag.xcodeproj` and try the simulated car on
 | Log | Every message exchanged, with the VIN left out |
 | Battery registration | **Locked.** See "Battery registration" in `docs/PROTOCOL.md` |
 
+**Ask Claude about this** appears next to errors, fault codes and battery readings. It prepares a
+question with the details and the log, without the VIN, for you to send. The app sends nothing itself.
+
 Reads and clearing fault codes are the only messages that can leave the app. Anything
 else is refused in one place, `policyCheck()` in `app/core/uds.js`.
 
@@ -38,16 +39,18 @@ needs a USB-C Ethernet adapter. The same adapter is used for the iPhone later.
 
 1. In this folder, run `node laptop/server.js` and open http://localhost:8630.
    To see it without a car, add `--demo`.
-2. Plug the cable into the port under the dash and into the laptop's Ethernet port.
-3. Ignition on, engine off. Wait about 20 seconds.
+2. Turn Wi-Fi off on the laptop. The page keeps working without it.
+3. Plug the cable into the port under the dash and into the laptop's Ethernet port.
+   Ignition on, engine off. Wait about a minute, so that both sides have an address.
 4. Press **Find the car's address**, then the address that appears. Write it down.
 5. On the Battery tab, check that:
    - the odometer matches the dashboard. This confirms the history record is read correctly.
    - the note under "Battery sensor" says the two readings match.
-6. If something is missing or wrong, copy the log. It holds what is needed to fix it.
+6. If something is missing or wrong, copy the log. It holds what is needed to fix it. After a
+   failed or lost connection, the button is on the first screen.
 
 If no car is found: the computer may have asked about the firewall or local network access,
-so allow Node.js (on a Mac, allow Terminal). Turning Wi-Fi off also helps.
+so allow Node.js (on a Mac, allow Terminal).
 
 Keep the ignition on only as long as you need. It drains the battery.
 
@@ -57,8 +60,8 @@ You need a Mac with Xcode 16 or newer and a free Apple account.
 
 1. Clone this repository on the Mac, or copy the whole folder. The Xcode project uses the `app` folder next to `ios`.
 2. Open `ios/F30Diag.xcodeproj`.
-3. Select the F30Diag target, then **Signing & Capabilities**. Choose your personal team
-   and change the bundle identifier to something unique.
+3. Under Signing & Capabilities, check that your team is selected. The bundle identifier is
+   already set. With another Apple account, change that too.
 4. On the iPhone, turn on **Settings > Privacy & Security > Developer Mode**.
 5. Connect the iPhone, select it at the top of Xcode and press Run. The first time, iOS
    asks you to trust the developer under **Settings > General > VPN & Device Management**.
@@ -81,6 +84,7 @@ changes, find it again with the laptop.
     node --test                  run all tests
     node laptop/server.js --demo app plus simulated car
     node laptop/sim-server.js    simulated car on the home network, to test the iPhone over Wi-Fi
+                                 (stop it afterwards, anyone on the network can reach it)
 
     app/core     protocol, decoding, safety policy, simulated car (no browser code)
     app          screens, shared by laptop and iPhone

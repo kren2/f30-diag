@@ -119,6 +119,7 @@ test('implausible or badly sized battery data is refused', () => {
   assert.equal(dme.decodeAep2(new Uint8Array(28).fill(255)).ok, false);
   assert.equal(dme.decodeAep1(new Uint8Array(68).fill(255)).ok, false);
   assert.equal(dme.decodeBze(new Uint8Array(20)).ok, false);
+  assert.equal(dme.decodeBze(new Uint8Array(70).fill(255)).ok, false);
   assert.equal(dme.decodeLive(dme.LIVE[0], Uint8Array.from([1])).ok, false);
   assert.equal(dme.crossCheckIbs({ ok: true, voltage: 12.4, current: -10 }, 14.2, -10), false);
   assert.equal(dme.crossCheckIbs({ ok: true, voltage: 12.4, current: -10 }, undefined, undefined), false);
@@ -218,4 +219,50 @@ test('a failed send counts as a lost connection and is reported once', async () 
   transport.onClose('again');
   await assert.rejects(client.request(0x12, [0x22, 1, 1]), { kind: 'closed' });
   assert.equal(reasons.length, 1);
+});
+
+test('the battery condition record is read at its short and its full length', () => {
+  const head = [58, 59, 59, 61, 62, 62, 80, 54, 55, 58, 56, 59, 60, 80, 20, 20, 21, 21, 22, 22, 80, 0, 0x12, 0x1a];
+  for (const extra of [0, 1, 46]) {
+    const b = F30.dme.decodeBze(Uint8Array.from([...head, ...new Array(extra).fill(7)]));
+    assert.deepEqual([b.ok, b.active, b.condition, b.deepDischarged, b.waterLoss, b.replacements, b.wrongReplacement],
+      [true, true, 'replace', true, false, 2, true]);
+  }
+});
+
+test('a gateway nack repeats a read, never a clear', async () => {
+  const m = manual();
+  const nack = () => m.transport.onData(F30.hsfz.encode(0xff, new Uint8Array(0)));
+  const read = m.client.request(0x12, [0x22, 0x43, 0x00]);
+  await m.tick(); nack();
+  await new Promise((r) => setTimeout(r, 15));
+  m.ack(0x12); m.say(0x12, 0x62, 0x43, 0x00, 5);
+  assert.deepEqual(Array.from(await read), [5]);
+  assert.equal(m.transport.sent.length, 2);
+  const clear = m.client.request(0x12, F30.uds.CLEAR_FAULTS, { intent: 'clear-faults' });
+  await m.tick(); nack();
+  await assert.rejects(clear, { kind: 'gateway' });
+  assert.equal(m.transport.sent.length, 3);
+});
+
+test('a car that goes silent mid-session ends the connection', async () => {
+  const m = manual();
+  let closed = 0;
+  m.transport.close = () => { closed++; };
+  const first = m.client.request(0x12, [0x22, 0x43, 0x00]);
+  await m.tick(); m.ack(0x12); m.say(0x12, 0x62, 0x43, 0x00, 5);
+  await first;
+  await assert.rejects(m.client.request(0x12, [0x22, 0x43, 0x00]), { kind: 'closed', message: /ignition/ });
+  assert.equal(closed, 1);
+});
+
+test('failures are noted for the log, without identification content', async () => {
+  const notes = [];
+  const transport = { send: async () => {} };
+  const client = new UdsClient(transport, { timing: FAST, note: (text) => notes.push(text) });
+  const pending = client.request(0x12, [0x22, 1, 1]);
+  await new Promise(setImmediate);
+  transport.onData(F30.hsfz.encode(0x11, Buffer.from(`BMWVIN${F30.SIM_VIN}`)));
+  await assert.rejects(pending, { kind: 'no-ack' });
+  assert.deepEqual(notes, ['Ignored frame type 0x11, 23 bytes', '12  The car did not acknowledge the request']);
 });
