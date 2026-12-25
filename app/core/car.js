@@ -111,6 +111,23 @@
     return result('retry', false, `An attempt ${on} got no clear answer, and the car still lists no new battery, so it did not register. You can try once more, for the last time.`);
   }
 
+  // A note that cannot be read may hide a registration, so it counts as a stop, never as "no note".
+  const UNREADABLE = {
+    state: 'unreadable', blocks: true,
+    text: 'This device cannot read its own note about earlier registrations, so it cannot tell whether one was already sent, and it sends nothing. Look at \u201cLast battery registered at\u201d: if it shows today\u2019s mileage, the battery is registered. To start the note afresh, delete this app and install it again, or on the laptop clear this site\u2019s data in the browser.',
+  };
+
+  // noted: the saved entry for this car, or null. earlier: what it means now, or null.
+  function attemptStatus(journal, vin, history) {
+    if (!journal || !vin) return { noted: null, earlier: null };
+    try {
+      const noted = journal.get(vin) || null;
+      return { noted, earlier: earlierAttempt(noted, history) };
+    } catch {
+      return { noted: null, earlier: UNREADABLE };
+    }
+  }
+
   class Car {
     constructor(client) {
       this.client = client;
@@ -230,8 +247,7 @@
       const state = await record(dme.DID.AEP2, dme.decodeAep2);
       if (!state.ok) problems.push('The battery size the car expects could not be read.');
       const history = await record(dme.DID.AEP1, dme.decodeAep1);
-      const noted = (vin && journal?.get(vin)) || null;
-      const earlier = earlierAttempt(noted, history);
+      const { noted, earlier } = attemptStatus(journal, vin, history);
       if (!history.ok) problems.push('The battery history could not be read, so the result could not be checked.');
       else if (earlier?.state !== 'done' && history.lastRegistration !== null && Math.abs(history.odometer - history.lastRegistration) <= 20) {
         problems.push('A battery is already registered at this mileage.');
@@ -265,12 +281,17 @@
         odometer: before.odometer, date: new Date().toDateString(), at: Date.now(),
         last: before.lastRegistration, previous: before.previousRegistration, tries: retryOf ? (retryOf.tries ?? 1) + 1 : 1,
       };
+      // Storage can fail at any moment. A failed write must not lose the outcome of a message already sent.
+      const write = (value) => {
+        try { journal?.set(value, vin); return true; } catch { return false; }
+      };
       // When it is certain that nothing ran, the note goes back to what it was.
-      const forget = () => journal?.set(retryOf, vin);
+      const forget = () => write(retryOf);
       if (journal) {
         // Written first: if the app dies while sending, it still knows.
-        journal.set(entry, vin);
-        if (journal.get(vin)?.at !== entry.at) {
+        let saved = false;
+        try { saved = write(entry) && journal.get(vin)?.at === entry.at; } catch { /* not saved */ }
+        if (!saved) {
           return { outcome: 'blocked', problems: ['This device could not save a note that the registration was sent.'] };
         }
       }
@@ -300,7 +321,7 @@
       } finally {
         this.client.allowRegistration = false;
       }
-      if (reply === 'yes') journal?.set({ ...entry, answer: 'yes' }, vin);
+      if (reply === 'yes') write({ ...entry, answer: 'yes' });
 
       const near = (a, b) => a !== null && b !== null && a >= b && a - b <= 20;
       let after = null;
@@ -333,5 +354,6 @@
   F30.MODULES = MODULES;
   F30.decodeFaults = decodeFaults;
   F30.earlierAttempt = earlierAttempt;
+  F30.attemptStatus = attemptStatus;
   if (typeof module !== 'undefined') module.exports = F30;
 })(globalThis);

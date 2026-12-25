@@ -134,7 +134,8 @@ The message is sent once per connection:
   `EnetBridge.swift` enforce the same again, along with their own list of allowed messages.
 - A disconnect drops everything still queued, and an old connection cannot write to a newer one.
 - The page saves a note before sending: VIN, mileage, time, and the two registrations the car listed.
-  Each device keeps its own note.
+  Each device keeps its own note. A note that cannot be read counts as a stop, never as "no note",
+  and nothing is sent unless the new note was saved and read back.
 
 Then the record is read back:
 

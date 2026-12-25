@@ -608,6 +608,35 @@ test('a repeated attempt that works is done, and is not sent a third time', asyn
   assert.equal(registrations(sim).length, 1);
 });
 
+test('a note that cannot be read or written is a stop, never "no note"', async () => {
+  const broken = () => { throw new Error('damaged'); };
+  // Cannot be read: nothing is sent, and the page is told why.
+  const unreadable = scripted([REGISTERED]);
+  const blocked = await unreadable.car.registerBattery({ settle: 1, journal: { get: broken, set() {} } });
+  assert.equal(blocked.outcome, 'blocked');
+  assert.match(blocked.problems.join(), /cannot read its own note/);
+  assert.equal(unreadable.sim.sent, 0);
+  const status = F30.attemptStatus({ get: broken }, F30.SIM_VIN, { ok: true });
+  assert.deepEqual([status.earlier.state, status.earlier.blocks], ['unreadable', true]);
+  assert.deepEqual(F30.attemptStatus(memory(), F30.SIM_VIN, { ok: true }), { noted: null, earlier: null });
+
+  // Cannot be written: nothing is sent.
+  const unwritable = scripted([REGISTERED]);
+  const refused = await unwritable.car.registerBattery({ settle: 1, journal: { get: () => null, set: broken } });
+  assert.equal(refused.outcome, 'blocked');
+  assert.match(refused.problems.join(), /could not save a note/);
+  assert.equal(unwritable.sim.sent, 0);
+
+  // Storage fails after the message went out: the outcome is still reported, not lost in an error.
+  const entries = {};
+  let writes = 0;
+  const failing = { get: (vin) => entries[vin] || null, set: (entry, vin) => { if (writes++) broken(); entries[vin] = entry; } };
+  const late = scripted([REGISTERED]);
+  assert.equal((await late.car.registerBattery({ settle: 1, journal: failing })).outcome, 'accepted');
+  assert.equal(late.sim.sent, 1);
+  assert.equal(entries[F30.SIM_VIN].tries, 1); // the note written before sending is still there
+});
+
 test('the app never sends the user elsewhere', () => {
   const fs = require('node:fs');
   const path = require('node:path');

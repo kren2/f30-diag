@@ -236,7 +236,7 @@
         row('Deeply discharged', detection.ok && detection.active ? (detection.deepDischarged ? 'Yes' : 'No') : null)),
       history.ok ? el('p', { class: 'note', textContent: 'Check the odometer against your dashboard. If it matches, this data is being read correctly.' }) : null);
 
-    const register = newBatteryCard(health, state.demo || !state.vin ? null : F30.earlierAttempt(journal.get(state.vin), history));
+    const register = newBatteryCard(health, state.demo ? null : F30.attemptStatus(journal, state.vin, history).earlier);
 
     const known = F30.dme.KNOWN_VARIANTS.includes(state.variant);
     view.replaceChildren(
@@ -267,11 +267,18 @@
     : 'With this reason, trying again gives the same answer: this engine computer does not take the command in the form this app sends. Use Ask Claude below. The log shows exactly what the car said, and the app can be changed to match.'}`;
 
   // Survives a reconnect and an app restart. The simulated car has none.
+  // It throws when the note cannot be read or written: "no note" must mean that none was ever saved.
   const journal = {
-    all: () => { try { return JSON.parse(store.get('battery-registration')) || {}; } catch { return {}; } },
+    all: () => {
+      const raw = localStorage.getItem('battery-registration');
+      if (raw === null) return {};
+      const notes = JSON.parse(raw);
+      if (!notes || typeof notes !== 'object' || Array.isArray(notes)) throw new Error('The saved note is damaged');
+      return notes;
+    },
     // An entry from before notes were kept per car counts for any car.
     get: (vin) => (journal.all().odometer ? journal.all() : journal.all()[vin] || null),
-    set: (entry, vin) => store.set('battery-registration', JSON.stringify({ ...journal.all(), [vin]: entry })),
+    set: (entry, vin) => localStorage.setItem('battery-registration', JSON.stringify({ ...journal.all(), [vin]: entry })),
   };
 
   // The card is redrawn on Refresh and on a tab change, so its state lives outside it.
