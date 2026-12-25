@@ -351,7 +351,7 @@ test('only the guarded path can open the registration', () => {
   assert.ok(files.length > 8);
   const having = (pattern) => files.filter((file) => pattern.test(fs.readFileSync(path.join(root, file), 'utf8'))).sort();
   assert.deepEqual(having(/allowRegistration = true/), ['app/core/car.js']);
-  assert.deepEqual(having(/REGISTER_BATTERY/), ['app/core/car.js', 'app/core/uds.js']);
+  assert.deepEqual(having(/REGISTER_BATTERY/), ['app/core/car.js', 'app/core/uds.js', 'laptop/gate.js']);
 });
 
 // A car whose answer to the registration is scripted, and whose record does not follow.
@@ -363,7 +363,7 @@ function scripted(reply, options = {}) {
   return { ...connect({ sim, ...options }), sim };
 }
 
-const memory = () => { let entry = null; return { get: () => entry, set: (e) => { entry = e; } }; };
+const memory = (entries = {}) => ({ get: (vin) => entries[vin] || null, set: (entry, vin) => { entries[vin] = entry; } });
 
 test('a second registration is refused, even if the car never updates its record', async () => {
   const { car, sim, client } = scripted([[0x71, 0x01, 0xf0, 0x30]]);
@@ -381,13 +381,13 @@ test('a reconnect does not allow a second registration', async () => {
     const again = scripted(reply);
     const result = await again.car.registerBattery({ settle: 1, journal });
     assert.equal(result.outcome, 'blocked');
-    assert.match(result.problems[0], /already sent/);
+    assert.match(result.problems[0], /not sent again|no clear answer/);
     assert.equal(again.sim.sent, 0);
   }
   // After a plain no, nothing ran, so another try is allowed later.
   const journal = memory();
   assert.equal((await scripted([[0x7f, 0x31, 0x22]]).car.registerBattery({ settle: 1, journal })).outcome, 'refused');
-  assert.equal(journal.get(), null);
+  assert.equal(journal.get(F30.SIM_VIN), null);
   // A device that cannot remember does not send.
   const forgetful = scripted([[0x71, 0x01, 0xf0, 0x30]]);
   assert.equal((await forgetful.car.registerBattery({ settle: 1, journal: { get: () => null, set() {} } })).outcome, 'blocked');
@@ -418,7 +418,7 @@ test('the engine is checked last, and an old check is not used', async () => {
   assert.equal(registrations(sim).length, 0);
   assert.equal(client.registrationSent, false);
   const check = car.checkRegistration.bind(car);
-  car.checkRegistration = async (o) => ({ ...(await check(o)), engineOffAt: Date.now() - 5000 });
+  car.checkRegistration = async (o) => ({ ...(await check(o)), checkedAt: Date.now() - 5000 });
   assert.equal((await car.registerBattery({ settle: 1 })).outcome, 'blocked');
   assert.equal(registrations(sim).length, 0);
 });
@@ -447,4 +447,237 @@ test('a disconnect drops everything still queued', async () => {
   await tick();
   assert.equal(transport.sent.length, 1);
   assert.equal(client.registrationSent, false);
+});
+
+// What follows came out of an outside audit on 2026-12-24.
+
+const REGISTERED = [0x71, 0x01, 0xf0, 0x30, 0x00];
+const history = (odometer, last, previous, length = 68) => {
+  const bytes = new Uint8Array(length);
+  [[12, odometer], [18, last], [19, previous]].forEach(([word, km]) => {
+    const raw = km === null ? 0xffff : km / 10;
+    bytes.set([raw >> 8, raw & 0xff], word * 2);
+  });
+  return Array.from(bytes);
+};
+
+// Registered at 50,000 km before. `after` is what the car lists once the command went out.
+function answering(reply, after, options) {
+  const made = scripted(reply, options);
+  const real = made.sim.dmeData.bind(made.sim);
+  made.sim.dmeData = (did) => (did !== 0x4022 ? real(did) : made.sim.sent ? after : history(84210, 50000, 28000));
+  return made;
+}
+
+test('done is only said when the reply and the whole record agree', async () => {
+  const good = history(84210, 84210, 50000);
+  const cases = [
+    ['verified', [REGISTERED], good],
+    ['verified', [[0x7f, 0x31, 0x78], REGISTERED], good],
+    ['accepted', [REGISTERED], history(84210, 50000, 28000)],
+    ['accepted', [REGISTERED], null],
+    ['accepted', [REGISTERED], history(0, 0, 0)],
+    ['unknown', [REGISTERED], history(123450, 123450, 50000)],
+    ['unknown', [REGISTERED], history(84210, 84210, 28000)],
+    ['unknown', [REGISTERED], history(80000, 80000, 50000)],
+    // BMW's own job takes any positive reply as OKAY, whatever follows the routine number.
+    ['accepted', [[...REGISTERED.slice(0, 4), 0xff]], history(84210, 50000, 28000)],
+    ['verified', [[...REGISTERED.slice(0, 4), 0xff]], good],
+    // The record is the proof, so a lost answer does not hide a registration.
+    ['verified', [], good],
+    ['unknown', [], history(84210, 50000, 28000)],
+    ['unknown', [], history(84210, 84210, 28000)],
+    ['unknown', [[0x7f, 0x31, 0x22]], history(0, 0, 0)],
+    ['unknown', [[0x7f, 0x31, 0x22]], good],
+    ['unknown', [[0x7f, 0x31, 0x22]], null],
+    ['unknown', [[0x7f, 0x31, 0x78], [0x7f, 0x31, 0x22]], history(84210, 50000, 28000)], // it had started
+    ['refused', [[0x7f, 0x31, 0x22]], history(84210, 50000, 28000)],
+  ];
+  for (const [outcome, reply, after] of cases) {
+    const journal = memory();
+    const result = await answering(reply, after).car.registerBattery({ settle: 1, journal });
+    assert.equal(result.outcome, outcome, `${JSON.stringify(reply)} ${after && after.slice(24, 40)}`);
+    assert.equal(journal.get(F30.SIM_VIN) === null, outcome === 'refused'); // only a certain no unlocks
+  }
+});
+
+test('an unclear refusal keeps the lock', async () => {
+  const same = history(84210, 50000, 28000);
+  for (const reply of [[0x7f, 0x31], [0x7f, 0x31, 0x22, 0x00], [0x7f, 0x31, 0x72], [0x7f, 0x31, 0x10], [0x7f, 0x31, 0x99]]) {
+    const journal = memory();
+    assert.equal((await answering([reply], same).car.registerBattery({ settle: 1, journal })).outcome, 'unknown');
+    const again = answering([reply], same);
+    assert.equal((await again.car.registerBattery({ settle: 1, journal })).outcome, 'blocked');
+    assert.equal(again.sim.sent, 0);
+  }
+});
+
+test('an earlier attempt is settled from the car’s own record', async () => {
+  const attempt = async (record, earlier) => {
+    const made = scripted([REGISTERED]);
+    const real = made.sim.dmeData.bind(made.sim);
+    made.sim.dmeData = (did) => (did === 0x4022 ? record : real(did));
+    const { problems } = await made.car.checkRegistration({ journal: memory({ [F30.SIM_VIN]: { odometer: earlier, date: 'x' } }) });
+    return problems.length;
+  };
+  assert.equal(await attempt(history(84210, 50000, 28000), 100000), 1); // odometer went backwards
+  assert.equal(await attempt(history(84710, 50000, 28000), 84210), 1); // not listed, and too soon to be the next battery
+  assert.equal(await attempt(history(84710, 84210, 50000), 84210), 1); // listed, but too soon
+  assert.equal(await attempt(history(150000, 84210, 50000), 84210), 0); // listed, and the next battery
+  assert.equal(await attempt(history(150000, 90000, 50000), 84210), 0); // registered with another tool since
+  assert.equal(await attempt(history(150000, 50000, 28000), 84210), 0); // never listed, but 1,000 km on it is the next battery
+
+  const at = 1000000;
+  const minutes = (n) => at + n * 60000;
+  const entry = { odometer: 84210, date: 'x', at, last: 50000, previous: 28000, tries: 1 };
+  const read = (bytes) => F30.dme.decodeAep1(Uint8Array.from(bytes));
+  const state = (e, record, now) => F30.earlierAttempt(e, record, now)?.state ?? null;
+  const same = read(history(84210, 50000, 28000));
+  assert.equal(state(null, same, at), null);
+  assert.equal(state(entry, { ok: false }, minutes(60)), 'unread');
+  assert.equal(state(entry, read(history(84210, 84210, 50000)), minutes(1)), 'done');
+  assert.equal(state({ ...entry, answer: 'yes' }, same, minutes(60)), 'accepted'); // the car said yes: never repeated
+  assert.equal(state(entry, same, minutes(9)), 'wait');
+  assert.equal(state(entry, same, at - 1), 'wait'); // a clock that went backwards
+  assert.equal(state(entry, same, minutes(10)), 'retry');
+  assert.equal(state(entry, read(history(84300, 50000, 28000)), minutes(60)), 'retry'); // driven a little since
+  assert.equal(state({ ...entry, tries: 2 }, same, minutes(60)), 'spent');
+  assert.equal(state(entry, read(history(84210, 60000, 50000)), minutes(60)), 'changed');
+  assert.equal(state(entry, read(history(84210, 50000, null)), minutes(60)), 'changed');
+  assert.equal(state({ odometer: 84210, date: 'x' }, same, minutes(60)), 'changed'); // a note without the old record proves nothing
+  for (const s of ['unread', 'done', 'accepted', 'wait', 'spent', 'changed']) {
+    const e = { ...entry, tries: s === 'spent' ? 2 : 1, answer: s === 'accepted' ? 'yes' : undefined };
+    const record = s === 'unread' ? { ok: false } : read(s === 'done' ? history(84210, 84210, 50000) : s === 'changed' ? history(84210, 60000, 50000) : history(84210, 50000, 28000));
+    assert.equal(F30.earlierAttempt(e, record, s === 'wait' ? minutes(1) : minutes(60)).blocks, true, s);
+  }
+  assert.equal(F30.earlierAttempt(entry, same, minutes(10)).blocks, false);
+});
+
+test('an attempt with no answer can be repeated once, after a wait, when the record shows nothing happened', async () => {
+  const journal = memory();
+  const later = () => { journal.get(F30.SIM_VIN).at -= 11 * 60000; };
+  const first = scripted([]);
+  assert.equal((await first.car.registerBattery({ settle: 1, journal })).outcome, 'unknown');
+  assert.equal(journal.get(F30.SIM_VIN).tries, 1);
+
+  const soon = scripted([]);
+  const waiting = await soon.car.registerBattery({ settle: 1, journal });
+  assert.equal(waiting.outcome, 'blocked');
+  assert.match(waiting.problems.join(), /ten minutes/);
+  assert.equal(soon.sim.sent, 0);
+
+  later();
+  const noted = { ...journal.get(F30.SIM_VIN) };
+  // A try that does not go out, or that the car plainly refuses, leaves the earlier note as it was.
+  const slow = scripted([]);
+  const check = slow.car.checkRegistration.bind(slow.car);
+  slow.car.checkRegistration = async (o) => ({ ...(await check(o)), checkedAt: Date.now() - 5000 });
+  assert.equal((await slow.car.registerBattery({ settle: 1, journal })).outcome, 'blocked');
+  assert.equal(slow.sim.sent, 0);
+  assert.deepEqual(journal.get(F30.SIM_VIN), noted);
+  const no = await scripted([[0x7f, 0x31, 0x22]]).car.registerBattery({ settle: 1, journal });
+  assert.deepEqual([no.outcome, no.nrc], ['refused', 0x22]);
+  assert.deepEqual(journal.get(F30.SIM_VIN), noted);
+
+  const second = scripted([]);
+  const { notice } = await second.car.checkRegistration({ journal });
+  assert.match(notice, /once more, for the last time/);
+  assert.equal((await second.car.registerBattery({ settle: 1, journal })).outcome, 'unknown');
+  assert.equal(second.sim.sent, 1);
+  assert.equal(journal.get(F30.SIM_VIN).tries, 2);
+
+  later();
+  const third = scripted([]);
+  const spent = await third.car.registerBattery({ settle: 1, journal });
+  assert.equal(spent.outcome, 'blocked');
+  assert.match(spent.problems.join(), /Two attempts/);
+  assert.equal(third.sim.sent, 0);
+});
+
+test('a repeated attempt that works is done, and is not sent a third time', async () => {
+  const journal = memory();
+  assert.equal((await scripted([]).car.registerBattery({ settle: 1, journal })).outcome, 'unknown');
+  journal.get(F30.SIM_VIN).at -= 11 * 60000;
+  const { car, sim } = connect();
+  assert.equal((await car.registerBattery({ settle: 1, journal })).outcome, 'verified');
+  assert.equal(registrations(sim).length, 1);
+  const again = connect({ sim }); // the same car, connected again
+  const result = await again.car.registerBattery({ settle: 1, journal });
+  assert.equal(result.outcome, 'blocked');
+  assert.deepEqual(result.problems.map((p) => /the car lists it/.test(p)), [true]);
+  assert.equal(registrations(sim).length, 1);
+});
+
+test('the app never sends the user elsewhere', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const app = path.join(__dirname, '..', 'app');
+  for (const name of fs.readdirSync(app, { recursive: true }).filter((n) => /\.(js|html)$/.test(n))) {
+    assert.doesNotMatch(fs.readFileSync(path.join(app, name), 'utf8'), /\b(workshop|dealer|mechanic|specialist)s?\b/i, name);
+  }
+});
+
+test('a missing reading, a short record or a missing VIN blocks the registration', async () => {
+  const cut = { 0x4022: 40, 0x4023: 23, 0x402b: 6 };
+  for (const did of [0x4022, 0x4023, 0x402b, 0x4606]) {
+    for (const change of [() => null, (bytes) => bytes.slice(0, cut[did] ?? 1)]) {
+      const { car, sim } = connect();
+      const real = sim.dmeData.bind(sim);
+      sim.dmeData = (d) => (d === did ? change(real(d)) : real(d));
+      const { outcome, problems } = await car.registerBattery({ settle: 1 });
+      assert.equal(outcome, 'blocked', did.toString(16));
+      assert.match(problems.join(), /could not be read/);
+      assert.equal(registrations(sim).length, 0);
+    }
+  }
+  const { car, sim } = connect();
+  const real = sim.answer.bind(sim);
+  sim.answer = (t, u) => (u[1] === 0xf1 && u[2] === 0x90 ? [[0x7f, 0x22, 0x31]] : real(t, u));
+  assert.match((await car.registerBattery({ settle: 1 })).problems.join(), /VIN/);
+  assert.equal(registrations(sim).length, 0);
+});
+
+test('a late engine speed cannot pass for a new one', async () => {
+  const { car, client, sim, transport } = connect();
+  const real = sim.answer.bind(sim);
+  let first = true;
+  sim.answer = (t, u) => {
+    if (u[1] !== 0x48 || u[2] !== 0x07) return real(t, u);
+    if (first) { first = false; return []; } // answers too late, just before the next reply
+    return [[0x62, 0x48, 0x07, 0, 0], [0x62, 0x48, 0x07, 0x0c, 0x80]];
+  };
+  assert.equal((await car.tryRead(0x12, 0x4807)).error.kind, 'timeout');
+  assert.match((await car.registerBattery({ settle: 1 })).problems.join(), /went missing/);
+  client.allowRegistration = true; // the client refuses by itself as well
+  const sent = transport.sent.length;
+  await assert.rejects(client.request(0x12, F30.uds.REGISTER_BATTERY, { intent: 'register-battery' }), { kind: 'policy' });
+  assert.equal(transport.sent.length, sent);
+  assert.equal(registrations(sim).length, 0);
+});
+
+test('a history that contradicts itself is refused', () => {
+  const ok = (bytes) => F30.dme.decodeAep1(Uint8Array.from(bytes)).ok;
+  assert.equal(ok(history(84210, 50000, 28000)), true);
+  assert.equal(ok(history(84210, 50000, 28000, 70)), true);
+  assert.equal(ok(history(84210, 50000, 230000)), false); // the older one is later
+  const days = history(84210, 50000, 28000);
+  days.splice(26, 2, 0x20, 0xe4); // 84,200 km yesterday
+  assert.equal(ok(days), true);
+  days.splice(28, 2, 0x20, 0xe6); // 84,220 km the day before
+  assert.equal(ok(days), false);
+});
+
+test('voltage is read again right before sending', async () => {
+  const { car, sim } = connect();
+  await car.checkRegistration();
+  assert.deepEqual(sim.requests.slice(-2).map((r) => F30.toHex(r.uds)), ['22 46 0C', '22 48 07']);
+});
+
+test('the simulated car takes only the exact battery message', () => {
+  const sim = new F30.SimCar();
+  for (const uds of [[0x31, 1, 0xf0, 0x30, 0, 0, 0], [0x31, 1, 0xf0, 0x30, 0xff, 0xff, 0xff], [0x31, 1, 0xf0, 0x30], [0x31, 1, 0xf0, 0x31, 0, 0x10, 0]]) {
+    assert.equal(sim.answer(0x12, uds)[0][0], 0x7f);
+  }
+  assert.equal(sim.replacements, 0);
+  assert.deepEqual(sim.answer(0x12, F30.uds.REGISTER_BATTERY), [REGISTERED]);
 });

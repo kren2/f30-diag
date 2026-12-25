@@ -29,13 +29,15 @@
     return { ok: true, value };
   }
 
+  const AEP1_MIN = 68; // 34 two-byte words
+
   const bad = (why) => ({ ok: false, why });
 
   // Everything below: field order and scaling come from the ECU file, byte
   // positions follow from that order. Implausible content is refused, not shown.
 
   function decodeIbs(b) {
-    if (b.length < 6) return bad(`reply too short (${b.length} bytes)`);
+    if (b.length !== 28) return bad(`expected 28 bytes, got ${b.length}`);
     const temperature = s16(b, 0) * 0.1;
     const voltage = u16(b, 2) * 0.00025 + 6;
     const current = u16(b, 4) * 0.08 - 200;
@@ -51,7 +53,7 @@
   }
 
   function decodeAep2(b) {
-    if (b.length < 23) return bad(`reply too short (${b.length} bytes)`);
+    if (b.length !== 29) return bad(`expected 29 bytes, got ${b.length}`);
     const charge = Array.from(b.slice(17, 23));
     if (b[0] < 30 || b[0] > 130) return bad('battery capacity out of range');
     if (charge[0] > 100) return bad('charge level out of range');
@@ -67,7 +69,8 @@
   }
 
   function decodeAep1(b) {
-    if (b.length < 40) return bad(`reply too short (${b.length} bytes)`);
+    // The listing numbers the words 0 to 34 and never uses 21, so the reply is 68 or 70 bytes.
+    if (b.length < AEP1_MIN) return bad(`reply too short (${b.length} bytes)`);
     const km = (index) => {
       const raw = u16(b, index * 2);
       return raw === 0xffff ? null : raw * 10;
@@ -75,8 +78,11 @@
     const odometer = km(12);
     const last = km(18);
     const previous = km(19);
-    if (odometer === null || odometer > 600000) return bad('odometer out of range');
+    if (!odometer || odometer > 600000) return bad('odometer out of range');
     if (last !== null && last > odometer + 20) return bad('registration is ahead of the odometer');
+    if (last !== null && previous !== null && previous > last) return bad('registrations are out of order');
+    // Words 13 to 17: the odometer on each of the last five days.
+    for (let day = 13; day <= 17; day++) if (km(day) > odometer) return bad('daily mileage is ahead of the odometer');
     return {
       ok: true,
       odometer,

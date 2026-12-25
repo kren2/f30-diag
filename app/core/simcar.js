@@ -70,10 +70,12 @@
         return [[0x54]];
       }
       if (uds[0] === 0x31 && target === 0x12) {
+        // Only the exact battery message. Written out here, so a wrong one in the app is noticed.
+        if (Array.from(uds).join() !== [0x31, 0x01, 0xf0, 0x30, 0x00, 0x10, 0x00].join()) return refuse(0x31);
         this.previousRegistration = this.lastRegistration;
         this.lastRegistration = Math.floor(this.odometer / 10);
         this.replacements++;
-        return [[0x71, uds[1], uds[2], uds[3]]];
+        return [[0x71, 0x01, 0xf0, 0x30, 0x00]];
       }
       return refuse(0x11);
     }

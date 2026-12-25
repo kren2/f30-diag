@@ -2,14 +2,33 @@ import Network
 import UIKit
 import WebKit
 
-/// Owns the TCP connection to the car. It only moves bytes: everything about what
-/// may be sent, and what replies mean, lives in app/core and is tested there.
+/// The last lock before the car. It does not trust the page: whatever the page asks for,
+/// only these frames pass. laptop/gate.js has the same list.
+enum Gate {
+    enum Kind { case read, clear, register }
+
+    static func kind(of data: Data) -> Kind? {
+        let b = [UInt8](data)
+        guard b.count >= 8, b[0..<4].reduce(0, { $0 << 8 | Int($1) }) == b.count - 6, b[4] == 0 else { return nil }
+        if b[5] == 0x13, b.count == 8 { return .read } // keep-alive answer
+        guard b[5] == 0x01 else { return nil }
+        let uds = Array(b[8...])
+        if uds.count == 3, uds[0] == 0x22 || (uds[0] == 0x19 && uds[1] == 0x02) { return .read }
+        if uds == [0x14, 0xff, 0xff, 0xff] { return .clear }
+        if uds == [0x31, 0x01, 0xf0, 0x30, 0x00, 0x10, 0x00], b[7] == 0x12 { return .register }
+        return nil
+    }
+}
+
+/// Owns the TCP connection to the car. It moves bytes that pass the gate above. What
+/// replies mean, and every check before a write, lives in app/core and is tested there.
 @MainActor
 final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
     weak var webView: WKWebView?
 
     private var connection: NWConnection?
     private var pendingConnect: CheckedContinuation<Void, Error>?
+    private var registered = false // one registration per connection, whatever the page asks
 
     private struct BridgeError: LocalizedError {
         let errorDescription: String?
@@ -154,6 +173,10 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
 
     private func send(_ data: Data) async throws {
         guard let connection else { throw BridgeError("Not connected") }
+        guard let kind = Gate.kind(of: data), !(kind == .register && registered) else {
+            throw BridgeError("Blocked: not on the allowed list")
+        }
+        if kind == .register { registered = true }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error { continuation.resume(throwing: error) } else { continuation.resume() }
@@ -173,8 +196,10 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
         finishConnect(.failure(BridgeError("Cancelled")))
         connection?.stateUpdateHandler = nil
         connection?.viabilityUpdateHandler = nil
-        connection?.cancel()
+        // After a registration, bytes the car has not taken yet must not arrive later.
+        if registered { connection?.forceCancel() } else { connection?.cancel() }
         connection = nil
+        registered = false
         UIApplication.shared.isIdleTimerDisabled = false
     }
 

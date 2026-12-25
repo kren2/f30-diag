@@ -94,3 +94,49 @@ test('an adapter without an address is named as the reason', async () => {
   await assert.rejects(findCar(async () => [], {}), /no address yet/);
   assert.deepEqual(await findCar(async () => [], wired), []);
 });
+
+test('the laptop refuses anything not on its own list, whatever the page asks', async (t) => {
+  const { port, post, sim } = await setup(t);
+  const stop = new AbortController();
+  const stream = await fetch(`http://127.0.0.1:${port}/api/events`, { signal: stop.signal });
+  const reading = (async () => { for await (const chunk of stream.body) void chunk; })().catch(() => {});
+  const connected = await post('connect', { host: '127.0.0.1' });
+  assert.equal(connected.status, 200, await connected.text());
+  const push = async (data) => {
+    const response = await post('send', { data: Buffer.from(data).toString('base64') });
+    const { error } = await response.json();
+    return error || response.status;
+  };
+  const send = (target, ...uds) => push(F30.hsfz.encodeDiag(0xf4, target, uds));
+  const BLOCKED = 'Blocked: not on the allowed list';
+  const battery = [0x31, 0x01, 0xf0, 0x30, 0x00, 0x10, 0x00];
+  for (let byte = 0; byte < battery.length; byte++) {
+    for (let bit = 0; bit < 8; bit++) {
+      const other = [...battery];
+      other[byte] ^= 1 << bit;
+      assert.equal(await send(0x12, ...other), BLOCKED);
+    }
+  }
+  assert.equal(await send(0x40, ...battery), BLOCKED);
+  assert.equal(await send(0x12, ...battery, 0), BLOCKED);
+  assert.equal(await send(0x12, 0x2e, 0x40, 0x22, 0), BLOCKED);
+  assert.equal(await send(0x12, 0x11, 0x01), BLOCKED);
+  assert.equal(await send(0x12, 0x14, 0xff, 0xff, 0x00), BLOCKED);
+  // Two messages glued together, a wrong length, and no data at all.
+  const read = Buffer.from(F30.hsfz.encodeDiag(0xf4, 0x12, [0x22, 0x40, 0x22]));
+  const wrongLength = Buffer.from(read);
+  wrongLength[3]++;
+  for (const data of [wrongLength, Buffer.concat([read, read]), read.subarray(0, 10), Buffer.alloc(0)]) {
+    assert.equal(await push(data), BLOCKED);
+  }
+  assert.equal(await send(0x12, 0x22, 0x40, 0x22), 200);
+  assert.equal(await send(0x12, 0x19, 0x02, 0x0c), 200);
+  assert.equal(await send(0x12, 0x14, 0xff, 0xff, 0xff), 200);
+  assert.equal(await send(0x12, ...battery), 200);
+  assert.equal(await send(0x12, ...battery), BLOCKED); // once per connection
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(sim.sim.requests.filter((r) => r.uds[0] === 0x31).length, 1);
+  assert.equal(sim.sim.requests.length, 4);
+  stop.abort();
+  await reading;
+});

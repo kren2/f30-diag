@@ -221,7 +221,7 @@
         row('Current', ibs.ok ? `${ibs.current.toFixed(1)} A` : null),
         row('Temperature', ibs.ok ? `${ibs.temperature.toFixed(0)} °C` : null)),
       ibs.ok ? el('p', { class: `note ${ibsVerified ? '' : 'warn'}`, textContent: ibsVerified
-        ? 'Voltage and current match a second reading from the engine computer.'
+        ? 'Voltage and current are close to a second reading from the engine computer.'
         : 'These do not match a second reading from the engine computer, so do not rely on them.' }) : null);
 
     const charge = health.ok ? health.chargeHistory.map((v) => (v === null ? '?' : `${v}`)).join(', ') : null;
@@ -236,7 +236,7 @@
         row('Deeply discharged', detection.ok && detection.active ? (detection.deepDischarged ? 'Yes' : 'No') : null)),
       history.ok ? el('p', { class: 'note', textContent: 'Check the odometer against your dashboard. If it matches, this data is being read correctly.' }) : null);
 
-    const register = newBatteryCard(health);
+    const register = newBatteryCard(health, state.demo || !state.vin ? null : F30.earlierAttempt(journal.get(state.vin), history));
 
     const known = F30.dme.KNOWN_VARIANTS.includes(state.variant);
     view.replaceChildren(
@@ -253,17 +253,25 @@
 
   // ---- new battery ---------------------------------------------------------
 
+  const LATER = 'Switch the ignition off, wait ten minutes, switch it on and connect again.';
   const OUTCOMES = {
     verified: ['Done. The car now lists a new battery at the current mileage.', 'good'],
-    accepted: ['The car accepted the command, but its record has not changed yet. Do not send it again. Switch the ignition off, wait five minutes, reconnect and look at \u201cLast battery registered at\u201d.', 'warn'],
-    refused: ['The car refused, and its record has not changed. A workshop can register the battery instead.', 'bad'],
-    unknown: ['No clear answer came back, so the battery may or may not be registered. Do not send it again. Reconnect and look at \u201cLast battery registered at\u201d.', 'warn'],
+    accepted: [`The car accepted the registration. Its history does not show it yet, which can take until the engine computer has been off. ${LATER} The New battery card then says whether the car lists it. It is not sent again.`, 'warn'],
+    unknown: [`No clear answer came back, so it is not known yet whether the battery was registered. ${LATER} The New battery card then says whether the car lists it, and offers one more try if it does not.`, 'warn'],
   };
+
+  // A refusal changes nothing in the car. What to do next depends on the reason it gave.
+  const AGAIN = [0x21, 0x22, 0x24, 0x83]; // busy, conditions, sequence, engine running
+  const refusedText = (nrc) => `The car refused, and nothing was changed. ${AGAIN.includes(nrc)
+    ? 'This reason can pass: check that the ignition is fully on and the engine is off, then disconnect, connect again and retry.'
+    : 'With this reason, trying again gives the same answer: this engine computer does not take the command in the form this app sends. Use Ask Claude below. The log shows exactly what the car said, and the app can be changed to match.'}`;
 
   // Survives a reconnect and an app restart. The simulated car has none.
   const journal = {
-    get: () => { try { return JSON.parse(store.get('battery-registration')); } catch { return null; } },
-    set: (entry) => store.set('battery-registration', JSON.stringify(entry)),
+    all: () => { try { return JSON.parse(store.get('battery-registration')) || {}; } catch { return {}; } },
+    // An entry from before notes were kept per car counts for any car.
+    get: (vin) => (journal.all().odometer ? journal.all() : journal.all()[vin] || null),
+    set: (entry, vin) => store.set('battery-registration', JSON.stringify({ ...journal.all(), [vin]: entry })),
   };
 
   // The card is redrawn on Refresh and on a tab change, so its state lives outside it.
@@ -277,7 +285,7 @@
     batteryCard.status.replaceChildren(...nodes);
   }
 
-  async function registerBattery(size) {
+  async function registerBattery() {
     const car = state.car;
     const mine = state.registration;
     if (!car || mine.busy || mine.sent) return;
@@ -295,11 +303,11 @@
     try {
       if (state.scanning) return blocked('Not possible now.', scan);
       show(el('p', { class: 'note', textContent: 'Checking the car. Nothing is sent yet\u2026' }));
-      const { problems, record } = await car.checkRegistration(options);
+      const { problems, record, capacityAh, notice } = await car.checkRegistration(options);
       if (state.car !== car) return;
       if (problems.length) return blocked('Not possible now.', problems);
       const yes = await confirmAction('Did you fit a new battery?',
-        `Continue only if a new battery is in the car, it is ${size} and the same type as the old one, and your dashboard shows about ${distance(record.odometer)}. This cannot be undone. This app has not registered a battery on a real car yet.`,
+        `${notice ? `${notice} ` : ''}Continue only if a new battery is in the car, its label says ${capacityAh} Ah and the same type as the old one, and your dashboard shows about ${distance(record.odometer)}. If any of these is different, cancel. Use only this device, and do not repeat it if another tool already registered this battery. This cannot be undone. This app has not registered a battery on a real car yet.`,
         'Yes, register it');
       if (!yes || state.car !== car) return show();
       if (state.scanning) return blocked('Not sent.', scan);
@@ -309,27 +317,31 @@
       mine.sent = result.outcome !== 'blocked';
       note(`Battery registration: ${result.outcome}`);
       if (result.outcome === 'blocked') return blocked('Not sent.', result.problems);
-      const [text, tone] = OUTCOMES[result.outcome];
+      const [text, tone] = result.outcome === 'refused' ? [refusedText(result.nrc), 'bad'] : OUTCOMES[result.outcome];
       const message = `${text}${result.why ? ` (${result.why})` : ''}`;
       if (state.car !== car) return showError(message);
       show(el('p', { class: tone, textContent: message }),
         askClaude(() => askText('I just registered a new battery. Tell me if it worked and what to do next.', `The app says: ${message}`)));
+      // The cards above now show what the car lists, next to what the app just said.
+      await showBattery();
+      if (state.car === car) batteryCard.status.scrollIntoView({ block: 'center' });
     } finally {
       mine.busy = false;
       paintRegistration();
     }
   }
 
-  function newBatteryCard(health) {
-    const size = health.ok ? `${health.capacityAh} Ah` : 'the same size';
+  // earlier: what a registration this device sent before means now, from F30.earlierAttempt().
+  function newBatteryCard(health, earlier) {
     batteryCard = {
       status: el('div', { role: 'status' }),
-      button: el('button', { textContent: 'Register a new battery', onclick: () => run(() => registerBattery(size)) }),
+      button: el('button', { textContent: 'Register a new battery', onclick: () => run(registerBattery) }),
     };
     paintRegistration();
     return card('New battery',
-      el('p', { textContent: `Only after a new battery has been fitted. This tells the car, so that it charges the new one correctly. Buy ${size}${health.ok ? ', which is what the car expects,' : ''} and the same type as the old one (AGM or not, see its label).` }),
+      el('p', { textContent: `Only after a new battery has been fitted. This tells the car, so that it charges the new one correctly. Buy the size and type printed on the old one (AGM or not).${health.ok ? ` The car is set up for ${health.capacityAh} Ah, so a battery of that size and the same type needs nothing else.` : ''}` }),
       el('p', { class: 'note', textContent: 'A different size or type also needs coding, which this app cannot do.' }),
+      earlier ? el('p', { class: earlier.state === 'done' ? 'good' : 'warn', textContent: earlier.text }) : null,
       batteryCard.button, batteryCard.status);
   }
 

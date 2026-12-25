@@ -76,6 +76,41 @@
     return faults.sort((a, b) => Number(b.present) - Number(a.present) || a.code.localeCompare(b.code));
   }
 
+  // Refusals that come before a routine starts: not supported, busy, conditions, session, security.
+  const NOT_STARTED = [0x11, 0x12, 0x13, 0x21, 0x22, 0x24, 0x31, 0x33, 0x7e, 0x7f, 0x83];
+
+  const RETRY_AFTER = 10 * 60 * 1000;
+
+  // What a registration noted earlier by this device means now, judged by the car's own record.
+  // entry: { odometer, date, at, last, previous, tries, answer }. Returns null once it no longer matters.
+  // The app settles this itself: the record either lists the battery, or shows that nothing happened.
+  function earlierAttempt(entry, history, now = Date.now()) {
+    if (!entry) return null;
+    const on = `on ${entry.date}`;
+    const result = (state, blocks, text) => ({ state, blocks, text });
+    if (!history.ok) return result('unread', true, `This app sent a registration ${on}. Whether it worked can only be checked once the battery history can be read.`);
+    if (history.odometer > entry.odometer + 1000) return null; // by now it is the next battery
+    if (history.lastRegistration !== null && history.lastRegistration >= entry.odometer - 20) {
+      return result('done', true, `This app registered a battery ${on}, and the car lists it. It does not send another one so soon.`);
+    }
+    if (entry.answer === 'yes') {
+      return result('accepted', true, `The car accepted a registration from this app ${on}. Its history does not show it in the place this app reads, but the car said yes, so it is not sent again.`);
+    }
+    const unchanged = history.odometer >= entry.odometer &&
+      history.lastRegistration === entry.last && history.previousRegistration === entry.previous;
+    if (!unchanged) {
+      return result('changed', true, `After the attempt ${on}, the car’s battery history neither lists a new battery nor matches what it was before. Nothing more is sent. Share the log with Claude to work out what happened.`);
+    }
+    if ((entry.tries ?? 1) >= 2) {
+      return result('spent', true, `Two attempts got no clear answer, and the car’s battery history did not change. A third would not go differently. Share the log with Claude to find out why.`);
+    }
+    const waited = now - entry.at;
+    if (!(waited >= RETRY_AFTER)) {
+      return result('wait', true, `An attempt ${on} got no clear answer, and the car lists no new battery so far. Switch the ignition off, wait ten minutes, switch it on and connect again. If the car still lists none then, you can try once more.`);
+    }
+    return result('retry', false, `An attempt ${on} got no clear answer, and the car still lists no new battery, so it did not register. You can try once more, for the last time.`);
+  }
+
   class Car {
     constructor(client) {
       this.client = client;
@@ -175,7 +210,7 @@
     }
 
     // Everything that must be true before a registration may be sent. Reads only.
-    // journal: { get(), set(entry) } remembers a registration across connections.
+    // journal: { get(vin), set(entry, vin) } remembers a registration across connections.
     async checkRegistration({ journal } = {}) {
       const problems = [];
       const live = async (id) => {
@@ -184,76 +219,119 @@
         const result = bytes ? dme.decodeLive(item, bytes) : { ok: false };
         return result.ok ? result.value : null;
       };
+      const record = async (did, decode) => {
+        const { bytes } = await this.tryRead(dme.ADDRESS, did);
+        return bytes ? decode(bytes) : { ok: false };
+      };
+      const vin = await this.readVin();
+      if (!vin) problems.push('The car’s VIN could not be read.');
       const variant = await this.readDmeVariant();
       if (!dme.KNOWN_VARIANTS.includes(variant)) problems.push('This engine computer is not one the command is documented for.');
+      const state = await record(dme.DID.AEP2, dme.decodeAep2);
+      if (!state.ok) problems.push('The battery size the car expects could not be read.');
+      const history = await record(dme.DID.AEP1, dme.decodeAep1);
+      const noted = (vin && journal?.get(vin)) || null;
+      const earlier = earlierAttempt(noted, history);
+      if (!history.ok) problems.push('The battery history could not be read, so the result could not be checked.');
+      else if (earlier?.state !== 'done' && history.lastRegistration !== null && Math.abs(history.odometer - history.lastRegistration) <= 20) {
+        problems.push('A battery is already registered at this mileage.');
+      }
+      if (earlier?.blocks) problems.push(earlier.text);
+      const ibs = await record(dme.DID.IBS, dme.decodeIbs);
+      const current = await live('battCurrent');
+      // Last, so that as little time as possible passes before the message goes out.
+      const checkedAt = Date.now();
       const voltage = await live('voltage');
       if (voltage === null) problems.push('The battery voltage could not be read.');
       else if (voltage < 12) problems.push(`The battery is at ${voltage.toFixed(1)} V. Charge it to at least 12 V first.`);
-      const { bytes } = await this.tryRead(dme.ADDRESS, dme.DID.AEP1);
-      const record = bytes ? dme.decodeAep1(bytes) : { ok: false };
-      if (!record.ok) problems.push('The battery history could not be read, so the result could not be checked.');
-      else if (record.lastRegistration !== null && Math.abs(record.odometer - record.lastRegistration) <= 20) {
-        problems.push('A battery is already registered at this mileage.');
-      }
-      const earlier = journal?.get();
-      if (earlier && !(record.ok && Math.abs(record.odometer - earlier.odometer) > 1000)) {
-        problems.push(`This app already sent a registration on ${earlier.date}. It does not send another one so soon.`);
-      }
-      // Last, so that as little time as possible passes before the message goes out.
-      const engineOffAt = Date.now();
+      if (!ibs.ok || current === null) problems.push('The battery sensor could not be read.');
+      else if (voltage !== null && !dme.crossCheckIbs(ibs, voltage, current)) problems.push('The battery sensor and the engine computer disagree.');
       const rpm = await live('rpm');
       if (rpm === null) problems.push('The engine speed could not be read.');
       else if (rpm > 0) problems.push('The engine is running. Switch it off and leave the ignition on.');
-      return { problems, record, engineOffAt };
+      if (this.client.overdue.has(dme.ADDRESS)) problems.push('An answer from the engine computer went missing. Disconnect, connect again and retry.');
+      // retryOf: the unanswered attempt this one would repeat. notice: what to tell the user about it.
+      const retry = earlier?.state === 'retry';
+      return { problems, vin, record: history, capacityAh: state.capacityAh, checkedAt, retryOf: retry ? noted : null, notice: retry ? earlier.text : null };
     }
 
-    // Sends the registration once, never again, then reads the record back.
-    // outcome: blocked (nothing sent) | verified | accepted (record not updated yet) | refused | unknown
+    // Sends the registration once per connection, then reads the record back.
+    // outcome: blocked (nothing sent) | verified | accepted (record does not show it yet) | refused | unknown
     async registerBattery({ settle = 1000, journal } = {}) {
-      const { problems, record: before, engineOffAt } = await this.checkRegistration({ journal });
+      const { problems, vin, record: before, checkedAt, retryOf } = await this.checkRegistration({ journal });
       if (problems.length) return { outcome: 'blocked', problems };
-      if (this.client.registrationSent) return { outcome: 'blocked', problems: ['The registration was already sent once.'] };
+      if (this.client.registrationSent) return { outcome: 'blocked', problems: ['The registration was already sent once on this connection.'] };
+      const entry = {
+        odometer: before.odometer, date: new Date().toDateString(), at: Date.now(),
+        last: before.lastRegistration, previous: before.previousRegistration, tries: retryOf ? (retryOf.tries ?? 1) + 1 : 1,
+      };
+      // When it is certain that nothing ran, the note goes back to what it was.
+      const forget = () => journal?.set(retryOf, vin);
       if (journal) {
         // Written first: if the app dies while sending, it still knows.
-        journal.set({ odometer: before.odometer, date: new Date().toDateString() });
-        if (journal.get()?.odometer !== before.odometer) {
+        journal.set(entry, vin);
+        if (journal.get(vin)?.at !== entry.at) {
           return { outcome: 'blocked', problems: ['This device could not save a note that the registration was sent.'] };
         }
       }
-      let outcome = 'accepted';
+      let reply = 'none'; // yes | no | none (silence, or a failure once it had started)
       let why = null;
+      let nrc = null;
       this.client.allowRegistration = true;
       try {
-        await this.client.request(dme.ADDRESS, F30.uds.REGISTER_BATTERY,
-          { intent: 'register-battery', timeout: 5000, notAfter: engineOffAt + 3000 });
+        const status = await this.client.request(dme.ADDRESS, F30.uds.REGISTER_BATTERY,
+          { intent: 'register-battery', timeout: 5000, notAfter: checkedAt + 3000 });
+        // BMW's own job reports OKAY for any positive reply and looks at nothing after it
+        // (docs/PROTOCOL.md). A status other than none or 00 is kept for the log.
+        reply = 'yes';
+        if (status.length > 1 || (status.length === 1 && status[0] !== 0)) why = `The car said yes, with status ${F30.toHex(status)}`;
       } catch (error) {
         why = error.message;
         if (!this.client.registrationSent) {
-          journal?.set(null);
+          forget();
           return { outcome: 'blocked', problems: [why] };
         }
-        // Only a plain no from the module itself is a refusal. After "still working",
-        // or when the gateway objects, the routine may have run.
-        outcome = error.kind === 'negative' && !error.pending ? 'refused' : 'unknown';
+        // Only these say that the routine did not start. After "still working", a gateway
+        // error, a cut-off reply or a failure while running, it may have.
+        if (error.kind === 'negative' && error.complete && !error.pending && NOT_STARTED.includes(error.nrc)) {
+          reply = 'no';
+          nrc = error.nrc;
+        }
       } finally {
         this.client.allowRegistration = false;
       }
-      for (let attempt = 0; attempt < 3 && !this.client.closed; attempt++) {
+      if (reply === 'yes') journal?.set({ ...entry, answer: 'yes' }, vin);
+
+      const near = (a, b) => a !== null && b !== null && a >= b && a - b <= 20;
+      let after = null;
+      let listed = false;
+      for (let attempt = 0; attempt < 3 && !listed && !this.client.closed; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, settle));
         const { bytes } = await this.tryRead(dme.ADDRESS, dme.DID.AEP1).catch(() => ({}));
-        const after = bytes ? dme.decodeAep1(bytes) : { ok: false };
-        if (after.ok && after.lastRegistration !== null && after.lastRegistration !== before.lastRegistration &&
-            Math.abs(after.lastRegistration - after.odometer) <= 20) {
-          return { outcome: 'verified', before, after };
-        }
+        const record = bytes ? dme.decodeAep1(bytes) : { ok: false };
+        after = record.ok ? record : null;
+        // The new entry is at today's mileage, and the old one moved down a place.
+        listed = record.ok && near(record.odometer, before.odometer) && Math.abs(record.lastRegistration - record.odometer) <= 20 &&
+          record.lastRegistration !== null && record.previousRegistration === before.lastRegistration;
       }
-      if (outcome === 'refused') journal?.set(null);
-      return { outcome, why, before };
+      const unchanged = after !== null && near(after.odometer, before.odometer) &&
+        after.lastRegistration === before.lastRegistration && after.previousRegistration === before.previousRegistration;
+      // The car's own record is the proof, also when its answer was lost.
+      if (listed && reply !== 'no') return { outcome: 'verified', why, before, after };
+      if (reply === 'no' && unchanged) {
+        forget();
+        return { outcome: 'refused', why, nrc, before };
+      }
+      if (reply === 'yes' && (after === null || unchanged)) return { outcome: 'accepted', why, before };
+      const doubt = after === null ? 'Its battery history could not be read afterwards'
+        : unchanged ? null : 'Its battery history does not fit that answer';
+      return { outcome: 'unknown', why: [why, doubt].filter(Boolean).join('. ') || null, before, after };
     }
   }
 
   F30.Car = Car;
   F30.MODULES = MODULES;
   F30.decodeFaults = decodeFaults;
+  F30.earlierAttempt = earlierAttempt;
   if (typeof module !== 'undefined') module.exports = F30;
 })(globalThis);

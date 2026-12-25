@@ -32,9 +32,10 @@
 
   const CLEAR_FAULTS = [0x14, 0xff, 0xff, 0xff];
 
-  // Sets the battery bit and nothing else. Not yet tried on a car. See docs/PROTOCOL.md,
-  // "Battery registration". Routine F030 also resets engine adaptations, chosen by these
-  // same three bytes, so nothing but this exact message may ever be sent to it.
+  // Sets the battery bit and nothing else. These are the bytes BMW's own job sends, read from
+  // dme_bx8.prg. Not yet tried on a car. See docs/PROTOCOL.md, "Battery registration".
+  // Routine F030 also resets engine adaptations, chosen by these same three bytes, so nothing
+  // but this exact message may ever be sent to it.
   const REGISTER_BATTERY = [0x31, 0x01, 0xf0, 0x30, 0x00, 0x10, 0x00];
 
   const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -64,6 +65,7 @@
       this.queue = Promise.resolve();
       this.waiter = null;
       this.hasAcked = new Set();
+      this.overdue = new Set(); // modules that owe a reply: it could arrive later and pass for a new one
       this.closed = false;
       transport.onData = (chunk) => this._onData(chunk);
       transport.onClose = (reason) => this._onClose(reason);
@@ -98,6 +100,7 @@
       }
       if (uds[0] === 0x31) {
         if (this.registrationSent) throw new DiagError('policy', 'Blocked: the registration was already sent once');
+        if (this.overdue.has(target)) throw new DiagError('policy', 'Blocked: a late answer could be mistaken for a new one');
         this.registrationSent = true;
       }
       const reply = new Promise((resolve, reject) => {
@@ -120,6 +123,7 @@
       const waiter = this.waiter;
       clearTimeout(waiter.timer);
       waiter.timer = setTimeout(() => {
+        this.overdue.add(waiter.target);
         // The gateway acknowledges on behalf of a module. If it did so before and
         // is silent now, the link is gone: cable out, or the car went to sleep.
         if (kind === 'no-ack' && this.hasAcked.has(waiter.target)) {
@@ -214,7 +218,7 @@
           return;
         }
         const code = (nrc ?? 0).toString(16).padStart(2, '0').toUpperCase();
-        this._settle(waiter, 'reject', new DiagError('negative', `Module refused: ${NRC[nrc] || 'unknown reason'} (0x${code})`, { nrc, pending: waiter.pending }));
+        this._settle(waiter, 'reject', new DiagError('negative', `Module refused: ${NRC[nrc] || 'unknown reason'} (0x${code})`, { nrc, pending: waiter.pending, complete: uds.length === 3 }));
         return;
       }
       // Drop late replies that belong to an earlier, timed-out request.

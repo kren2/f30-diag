@@ -24,14 +24,15 @@ Next step: the first connection to the car, below.
 | Faults | Scans every module, reads its codes, clears them one module at a time after a confirmation |
 | Live | Voltage, currents, engine speed, temperatures, boost |
 | Log | Every message exchanged, with the VIN left out |
-| New battery | Registers a new battery of the same size and type, once, after checks and a question. **Not tried on a car yet.** See "Battery registration" in `docs/PROTOCOL.md` |
+| New battery | Registers a new battery of the same size and type, once, after checks and a question, then checks the car's own record to see that it took. **Not tried on a car yet.** See "Battery registration" in `docs/PROTOCOL.md` |
 | Coding | Not included. A battery of another size or type needs it |
 
 **Ask Claude about this** appears next to errors, fault codes and battery readings. It prepares a
 question with the details and the log, without the VIN, for you to send. The app sends nothing itself.
 
 Reads, clearing fault codes and registering a battery are the only messages that can leave the app. Anything
-else is refused in one place, `policyCheck()` in `app/core/uds.js`.
+else is refused by `policyCheck()` in `app/core/uds.js`, and again by the part that holds the
+connection (`laptop/gate.js` on the laptop, `EnetBridge.swift` on the iPhone).
 
 ## 1. Check it on the car with the laptop
 
@@ -92,3 +93,4 @@ changes, find it again with the laptop.
     app          screens, shared by laptop and iPhone
     laptop       local server that connects the browser to the car
     ios          thin iPhone shell: a web view and a TCP connection
+    tools        read_prg.py: reads a job out of a BMW .prg file, to check a message against it

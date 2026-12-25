@@ -7,6 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { discover, localAddressFor } = require('./discover.js');
 const { startSim } = require('./sim-server.js');
+const { frameKind } = require('./gate.js');
 
 const APP = path.join(__dirname, '..', 'app');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -20,6 +21,7 @@ function isLocalAddress(host) {
 
 function createServer({ carPort = 6801, find = discover } = {}) {
   let socket = null;
+  let registered = false; // one registration per connection, whatever the page asks
   let events = null;
   const seenVia = new Map(); // car address -> our adapter that found it
 
@@ -28,7 +30,9 @@ function createServer({ carPort = 6801, find = discover } = {}) {
   const drop = () => {
     const old = socket;
     socket = null;
-    if (old) old.destroy();
+    // After a registration, bytes the car has not taken yet must not arrive later.
+    if (old && registered) old.resetAndDestroy();
+    else if (old) old.destroy();
   };
 
   const connect = (host) => new Promise((resolve, reject) => {
@@ -39,7 +43,7 @@ function createServer({ carPort = 6801, find = discover } = {}) {
     const next = net.createConnection({ host, port: carPort, localAddress: via });
     const timer = setTimeout(() => next.destroy(new Error('No answer at this address')), 5000);
     next.setNoDelay(true);
-    next.once('connect', () => { clearTimeout(timer); socket = next; resolve(); });
+    next.once('connect', () => { clearTimeout(timer); socket = next; registered = false; resolve(); });
     next.on('data', (chunk) => { if (socket === next) emit({ type: 'data', data: chunk.toString('base64') }); });
     next.on('error', (error) => {
       clearTimeout(timer);
@@ -60,7 +64,11 @@ function createServer({ carPort = 6801, find = discover } = {}) {
     },
     send: async ({ data }) => {
       if (!socket) throw new Error('Not connected');
-      socket.write(Buffer.from(data, 'base64'));
+      const frame = Buffer.from(String(data), 'base64');
+      const kind = frameKind(frame);
+      if (!kind || (kind === 'register' && registered)) throw new Error('Blocked: not on the allowed list');
+      if (kind === 'register') registered = true;
+      socket.write(frame);
     },
     close: async () => drop(),
     discover: async () => {
