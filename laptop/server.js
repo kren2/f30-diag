@@ -10,7 +10,7 @@ const { startSim } = require('./sim-server.js');
 const { frameKind } = require('./gate.js');
 
 const APP = path.join(__dirname, '..', 'app');
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+const TYPES = { '.png': 'image/png', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 
 // Never let a page point the bridge at anything but a directly attached network.
 function isLocalAddress(host) {
