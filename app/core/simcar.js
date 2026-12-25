@@ -43,7 +43,7 @@
           words[12] = Math.floor(this.odometer / 10);
           words[18] = this.lastRegistration;
           words[19] = this.previousRegistration;
-          return [...words.flatMap(w), ...new Array(28).fill(0)];
+          return [...words.flatMap(w), ...new Array(30).fill(0)];
         }
         case 0x403b: return [58, 59, 59, 61, 62, 62, 80, 54, 55, 58, 56, 59, 60, 80, 20, 20, 21, 21, 22, 22, 80, 0, this.replacements, 0x11, ...new Array(46).fill(0)];
         default: return null;

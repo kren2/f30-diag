@@ -6,7 +6,7 @@
 
   let active = null;
   const deliver = (event) => {
-    if (!active) return;
+    if (!active || (event.session && event.session !== active.session)) return;
     if (event.type === 'data') active.onData(fromBase64(event.data));
     if (event.type === 'close') { const old = active; active = null; old.onClose(event.reason); }
   };
@@ -58,9 +58,9 @@
     if (active) await disconnect();
     const transport = {
       // An old transport must never write to, or close, a newer connection.
-      send: async (bytes) => {
+      send: async (bytes, notAfter) => {
         if (active !== transport) throw new Error('Not connected');
-        return bridge.call('send', { data: toBase64(bytes) });
+        return bridge.call('send', { data: toBase64(bytes), session: transport.session, ...(notAfter === undefined ? {} : { notAfter }) });
       },
       close: async () => {
         if (active !== transport) return;
@@ -72,7 +72,7 @@
     };
     active = transport; // the car may speak as soon as the socket opens
     try {
-      await bridge.call('connect', { host });
+      transport.session = await bridge.call('connect', { host });
     } catch (error) {
       if (active === transport) active = null;
       throw error;

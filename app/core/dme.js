@@ -7,7 +7,8 @@
   const s16 = (b, i) => (u16(b, i) << 16) >> 16;
 
   // Module variant numbers (F150) for which the dme_bx8 file is the right one.
-  const KNOWN_VARIANTS = ['0F 1D 20', '0F 1D 22', '0F 1D 24', '0F 1D 26'];
+  const WRITE_VARIANTS = ['0F 1D 20', '0F 1D 22', '0F 1D 24']; // t_grtb 1.691
+  const KNOWN_VARIANTS = [...WRITE_VARIANTS, '0F 1D 26']; // additional read mapping only
 
   const DID = { AEP1: 0x4022, AEP2: 0x4023, IBS: 0x402b, BZE: 0x403b };
 
@@ -28,8 +29,6 @@
     if (value < item.min || value > item.max) return { ok: false, why: 'value out of range' };
     return { ok: true, value };
   }
-
-  const AEP1_MIN = 68; // 34 two-byte words
 
   const bad = (why) => ({ ok: false, why });
 
@@ -69,8 +68,8 @@
   }
 
   function decodeAep1(b) {
-    // The listing numbers the words 0 to 34 and never uses 21, so the reply is 68 or 70 bytes.
-    if (b.length < AEP1_MIN) return bad(`reply too short (${b.length} bytes)`);
+    // Revision 22.002 reads through data byte 69. Restrict to that layout until others are verified.
+    if (b.length !== 70) return bad(`expected 70 bytes, got ${b.length}`);
     const km = (index) => {
       const raw = u16(b, index * 2);
       return raw === 0xffff ? null : raw * 10;
@@ -79,6 +78,7 @@
     const last = km(18);
     const previous = km(19);
     if (!odometer || odometer > 600000) return bad('odometer out of range');
+    if (last === null && previous !== null) return bad('missing most recent registration');
     if (last !== null && last > odometer + 20) return bad('registration is ahead of the odometer');
     if (last !== null && previous !== null && previous > last) return bad('registrations are out of order');
     // Words 13 to 17: the odometer on each of the last five days.
@@ -113,6 +113,6 @@
     };
   }
 
-  F30.dme = { ADDRESS: 0x12, KNOWN_VARIANTS, DID, LIVE, decodeLive, decodeIbs, crossCheckIbs, decodeAep1, decodeAep2, decodeBze };
+  F30.dme = { ADDRESS: 0x12, KNOWN_VARIANTS, WRITE_VARIANTS, DID, LIVE, decodeLive, decodeIbs, crossCheckIbs, decodeAep1, decodeAep2, decodeBze };
   if (typeof module !== 'undefined') module.exports = F30;
 })(globalThis);

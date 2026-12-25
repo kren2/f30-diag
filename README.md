@@ -34,6 +34,10 @@ Reads, clearing fault codes and registering a battery are the only messages that
 else is refused by `policyCheck()` in `app/core/uds.js`, and again by the part that holds the
 connection (`laptop/gate.js` on the laptop, `EnetBridge.swift` on the iPhone).
 
+**Battery registration** requires a matching reply and history change to show success.
+If the outcome is uncertain, do not repeat it on another device or app version. Each
+installation saves its own record. See [the decision rules](docs/PROTOCOL.md#how-results-are-resolved).
+
 ## 1. Check it on the car with the laptop
 
 You need a laptop (Mac or Windows) with [Node.js](https://nodejs.org) and the ENET cable. A MacBook also
@@ -46,7 +50,7 @@ needs a USB-C Ethernet adapter. The same adapter is used for the iPhone later.
    Ignition on, engine off. Wait about a minute, so that both sides have an address.
 4. Press **Find the car's address**, then the address that appears. Write it down.
 5. On the Battery tab, check that:
-   - the odometer matches the dashboard. This confirms the history record is read correctly.
+   - the odometer matches the dashboard. Compare the two prior registration mileages independently as well.
    - the note under "Battery sensor" says the two readings match.
 6. If something is missing or wrong, copy the log. It holds what is needed to fix it. After a
    failed or lost connection, the button is on the first screen.

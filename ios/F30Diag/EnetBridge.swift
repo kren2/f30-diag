@@ -7,6 +7,13 @@ import WebKit
 enum Gate {
     enum Kind { case read, clear, register }
 
+    // Absolute milliseconds, from the same device as the page. Check on the
+    // main actor immediately before handing a registration to the socket.
+    static func fresh(_ deadline: Double?, now: Double = Date().timeIntervalSince1970 * 1000) -> Bool {
+        guard let deadline else { return false }
+        return deadline > now && deadline <= now + 3000
+    }
+
     static func kind(of data: Data) -> Kind? {
         let b = [UInt8](data)
         guard b.count >= 8, b[0..<4].reduce(0, { $0 << 8 | Int($1) }) == b.count - 6, b[4] == 0 else { return nil }
@@ -20,15 +27,18 @@ enum Gate {
     }
 }
 
-/// Owns the TCP connection to the car. It moves bytes that pass the gate above. What
-/// replies mean, and every check before a write, lives in app/core and is tested there.
+/// Owns the TCP connection to the car. It moves bytes that pass the gate above. The page
+/// decodes replies. Both layers enforce the registration deadline and one-send limit.
 @MainActor
 final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
     weak var webView: WKWebView?
 
+    private var session = UUID().uuidString
     private var connection: NWConnection?
     private var pendingConnect: CheckedContinuation<Void, Error>?
     private var registered = false // one registration per connection, whatever the page asks
+
+    private enum DispatchError: Error { case expired }
 
     private struct BridgeError: LocalizedError {
         let errorDescription: String?
@@ -54,11 +64,13 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
             switch action {
             case "connect":
                 try await connect(to: body["host"] as? String ?? "")
+                return (session, nil)
             case "send":
                 guard let text = body["data"] as? String, let data = Data(base64Encoded: text) else {
                     throw BridgeError("Malformed data")
                 }
-                try await send(data)
+                guard body["session"] as? String == session else { throw BridgeError("Connection changed") }
+                try await send(data, deadline: body["notAfter"] as? Double)
             case "close":
                 close()
             case "share":
@@ -67,6 +79,8 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
                 throw BridgeError("Not available on the iPhone")
             }
             return (true, nil)
+        } catch DispatchError.expired {
+            return (["notSent": "expired"], nil)
         } catch {
             return (nil, error.localizedDescription)
         }
@@ -115,6 +129,8 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
             next.start(queue: .main)
         }
 
+        guard next === connection else { throw BridgeError("Connection replaced") }
+        session = UUID().uuidString
         UserDefaults.standard.set(host, forKey: "host")
         UIApplication.shared.isIdleTimerDisabled = true
         receive(from: next)
@@ -158,7 +174,7 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
             MainActor.assumeIsolated {
                 guard let self, source === self.connection else { return }
                 if let data, !data.isEmpty {
-                    self.emit(["type": "data", "data": data.base64EncodedString()])
+                    self.emit(["type": "data", "session": self.session, "data": data.base64EncodedString()])
                 }
                 if let error {
                     self.lost(source, reason: error.localizedDescription)
@@ -171,12 +187,15 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
         }
     }
 
-    private func send(_ data: Data) async throws {
+    private func send(_ data: Data, deadline: Double?) async throws {
         guard let connection else { throw BridgeError("Not connected") }
         guard let kind = Gate.kind(of: data), !(kind == .register && registered) else {
             throw BridgeError("Blocked: not on the allowed list")
         }
-        if kind == .register { registered = true }
+        if kind == .register {
+            guard Gate.fresh(deadline) else { throw DispatchError.expired }
+            registered = true
+        }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error { continuation.resume(throwing: error) } else { continuation.resume() }
@@ -189,7 +208,7 @@ final class EnetBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigationD
         let wasConnecting = pendingConnect != nil
         finishConnect(.failure(BridgeError(reason)))
         close()
-        if !wasConnecting { emit(["type": "close", "reason": reason]) }
+        if !wasConnecting { emit(["type": "close", "session": session, "reason": reason]) }
     }
 
     private func close() {

@@ -31,7 +31,8 @@ test('full path: page bridge, TCP, simulated car, decoded battery', async (t) =>
   const { port, post } = await setup(t);
   const stop = new AbortController();
   const stream = await fetch(`http://127.0.0.1:${port}/api/events`, { signal: stop.signal });
-  const transport = { send: async (b) => { assert.equal((await post('send', { data: Buffer.from(b).toString('base64') })).status, 200); } };
+  let session;
+  const transport = { send: async (b) => { assert.equal((await post('send', { session, data: Buffer.from(b).toString('base64') })).status, 200); } };
   const client = new F30.uds.UdsClient(transport);
   (async () => {
     let text = '';
@@ -45,7 +46,7 @@ test('full path: page bridge, TCP, simulated car, decoded battery', async (t) =>
       }
     }
   })().catch(() => {});
-  assert.equal((await post('connect', { host: '127.0.0.1' })).status, 200);
+  session = (await (await post('connect', { host: '127.0.0.1' })).json()).result;
   const car = new F30.Car(client);
   assert.equal(await car.readVin(), F30.SIM_VIN);
   assert.equal((await car.readBattery()).ibsVerified, true);
@@ -101,11 +102,12 @@ test('the laptop refuses anything not on its own list, whatever the page asks', 
   const stream = await fetch(`http://127.0.0.1:${port}/api/events`, { signal: stop.signal });
   const reading = (async () => { for await (const chunk of stream.body) void chunk; })().catch(() => {});
   const connected = await post('connect', { host: '127.0.0.1' });
-  assert.equal(connected.status, 200, await connected.text());
-  const push = async (data) => {
-    const response = await post('send', { data: Buffer.from(data).toString('base64') });
-    const { error } = await response.json();
-    return error || response.status;
+  assert.equal(connected.status, 200);
+  const { result: session } = await connected.json();
+  const push = async (data, extra = {}) => {
+    const response = await post('send', { session, notAfter: Date.now() + 3000, ...extra, data: Buffer.from(data).toString('base64') });
+    const { result, error } = await response.json();
+    return error || result?.notSent || response.status;
   };
   const send = (target, ...uds) => push(F30.hsfz.encodeDiag(0xf4, target, uds));
   const BLOCKED = 'Blocked: not on the allowed list';
@@ -132,6 +134,11 @@ test('the laptop refuses anything not on its own list, whatever the page asks', 
   assert.equal(await send(0x12, 0x22, 0x40, 0x22), 200);
   assert.equal(await send(0x12, 0x19, 0x02, 0x0c), 200);
   assert.equal(await send(0x12, 0x14, 0xff, 0xff, 0xff), 200);
+  const frame = F30.hsfz.encodeDiag(0xf4, 0x12, battery);
+  for (const notAfter of [undefined, null, Date.now() - 1, Date.now() + 60000, '3000']) {
+    assert.match(await push(frame, { notAfter }), /expired/);
+  }
+  assert.match(await push(frame, { session: 'previous' }), /Connection changed/);
   assert.equal(await send(0x12, ...battery), 200);
   assert.equal(await send(0x12, ...battery), BLOCKED); // once per connection
   await new Promise((resolve) => setTimeout(resolve, 100));

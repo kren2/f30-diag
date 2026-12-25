@@ -95,10 +95,14 @@
     async _exchange(target, uds, options) {
       policyCheck(uds, options.intent, this.allowRegistration && target === 0x12);
       if (this.closed) throw new DiagError('closed', 'Not connected to the car');
-      if (options.notAfter !== undefined && Date.now() > options.notAfter) {
+      if (options.notAfter !== undefined && Date.now() >= options.notAfter) {
         throw new DiagError('expired', 'The checks took too long. Nothing was sent, try again.');
       }
       if (uds[0] === 0x31) {
+        const left = options.notAfter - Date.now();
+        if (!Number.isSafeInteger(options.notAfter) || left <= 0 || left > 3000) {
+          throw new DiagError('policy', 'Blocked: invalid registration deadline');
+        }
         if (this.registrationSent) throw new DiagError('policy', 'Blocked: the registration was already sent once');
         if (this.overdue.has(target)) throw new DiagError('policy', 'Blocked: a late answer could be mistaken for a new one');
         this.registrationSent = true;
@@ -111,7 +115,12 @@
       this._arm(this.timing.ack, 'no-ack', 'The car did not acknowledge the request');
       this.log('tx', target, uds);
       try {
-        await this.transport.send(F30.hsfz.encodeDiag(this.tester, target, uds));
+        const dispatch = await this.transport.send(F30.hsfz.encodeDiag(this.tester, target, uds), options.notAfter);
+        // Only an explicit pre-socket rejection is proof that a write never left.
+        if (uds[0] === 0x31 && dispatch?.notSent === 'expired' && this.waiter === waiter) {
+          this.registrationSent = false;
+          this._settle(waiter, 'reject', new DiagError('expired', 'The checks expired before dispatch. Check again.'));
+        }
       } catch (error) {
         // A failed write means the socket is gone, even if nobody reported it.
         this._onClose(`The connection to the car was lost (${error.message})`);

@@ -36,7 +36,7 @@ It covers MEVD17.2.3 and DME 8.x, the two families used on this engine. All valu
 | `4604`, `4807`, `4300`, `4402`, `4205` | Alternator current, rpm, coolant, oil, boost | Documented |
 | `402B` | Battery sensor, 28 bytes: temperature, voltage, current | Voltage confirmed by a second project, the rest derived. Cross-checked with `460C` and `4606` |
 | `4023` | 29 bytes. Byte 0 capacity, 1 health (byte − 128), 11 start limit, 17–22 charge today and 5 days back | Health and today's charge confirmed by a second project, the rest derived |
-| `4022` | 68 bytes or more. Words 0–1 charge totals, 12 odometer, 13–17 odometer on the last five days, 18–19 last two registrations (× 10 km) | Words 0, 12, 13, 18 and 19 read from BMW's file. The rest derived |
+| `4022` | 70 bytes supported. Words 0–1 charge totals, 12 odometer, 13–17 odometer on the last five days, 18–19 last two registrations (× 10 km) | Words 0, 12, 13, 18 and 19 read from BMW's file. The rest derived |
 | `403B` | Usable capacity by month, replacement count, condition flags | Derived. Flag bits documented in the `mevd1725` and `DME8FF_L` listings. More fields follow the 24 bytes used here, so longer replies are accepted |
 | `F150` | Variant index of the module. `0F 1D 20`, `22`, `24` and `26` mean `dme_bx8` applies | From a second project. The app warns on any other value |
 
@@ -81,7 +81,7 @@ BMW's descriptions, from the [ECU file listings](https://github.com/emdzej/ediab
   (`mevd174k`, `mevd176k`, `mevd17kw`) print "KWP 2000 $31 30 00 10 00 Bit setzen" for this job, and their
   selection job is the same one under `31 30`. The newer-protocol siblings (`mevd172`, `mevd1725`, `DME8FF_L`)
   name the same bit plainly: "Registrierung Batterietausch". `msd80` and `msd85` add the conditions:
-  ignition on and engine speed 0, which the app checks.
+  ignition on and engine speed 0. The app can measure the latter.
 - No listing prints the three bytes for the newer protocol. BMW's file does: see below.
 
 Checked against other work:
@@ -103,13 +103,13 @@ without running anything: `python3 tools/read_prg.py dme_bx8.prg STEUERN_BATTERI
 The file is not in this repository. Its 163 job names are the public listing's 165, in the same order,
 less two OBD test jobs added in the later revision the listing was made from.
 
-- The battery job loads the literal `31 01 F0 30 00 10 00`, addresses it to `12`, and sends it once.
+- The battery job loads the literal `31 01 F0 30 00 10 00`, addresses it to `12` and has a busy-response branch. The app sends it at most once per connection.
   These are the app's bytes exactly. No other message goes out before it: the start-up job only sets
   connection timing, so the default session is enough.
 - The selective-clear job starts from `31 01 F0 30 00 00 00`, fills in the caller's three bytes, and
   masks the second one with `EF`. BMW's own code removes the battery bit there, and sets it here.
 - The job reports `OKAY` for any positive reply (`71`) from `12`. It looks at nothing after that byte,
-  so the app also takes any positive reply as yes. A refusal is reported by its reason code.
+  while the app requires the matching `71 01 F0 30` echo. A positive reply alone means acceptance.
 - The history job sends `22 40 22` and reads big-endian words times 10 km: the odometer from data bytes
   24–25, the last registration from 36–37, the one before from 38–39. This is how the app reads them.
 
@@ -120,47 +120,44 @@ BMW's assignment table lists variants `0F 1D 20`, `22` and `24` for this file, w
 What is still missing: a run on a real B46/B48 car. The file shows what BMW's tool sends, not how this
 car answers or when its history updates.
 
-Before sending, `registerBattery()` requires a readable VIN, a known engine computer variant, the battery
-size, a full `4022` record with no registration at the current mileage, a battery sensor that agrees with
-the engine computer, at least 12 V, and engine speed 0. Voltage and engine speed are read last, and the
-message is dropped if it cannot leave within 3 seconds of that. It is also blocked if the engine computer
-left any earlier request unanswered on this connection, because a late answer could pass for a new one.
-The screen asks whether a new battery was fitted, and does not start during a fault scan. The app cannot
-tell for certain that the ignition is on, or whether the battery is AGM.
+### What the app checks
 
-The message is sent once per connection:
+The driver confirms a newly fitted battery of the same capacity and type. The app compares
+the VIN, variant, capacity, odometer and two prior registration mileages before and after
+confirmation. Engine speed must be zero. The driver checks ignition and battery chemistry.
+Only variants `0F 1D 20`, `22` and `24` are eligible for registration. The history decoder
+accepts the 70-byte layout because the inspected job reads through data index 69.
+This is a supported layout, not a claim about every car's reply length.
 
-- `UdsClient` allows one registration per connection, whatever came back. `laptop/gate.js` and
-  `EnetBridge.swift` enforce the same again, along with their own list of allowed messages.
-- A disconnect drops everything still queued, and an old connection cannot write to a newer one.
-- The page saves a note before sending: VIN, mileage, time, and the two registrations the car listed.
-  Each device keeps its own note.
+Both voltage readings must be at least 12 V, an app threshold. Sensor readings can move
+within the existing cross-check tolerances. The three-second deadline starts at the final
+sensor checks. JavaScript and both socket bridges enforce it. Each bridge associates
+requests with the connection that produced the readings. The deadline applies to socket
+submission. Network delivery and ECU processing can take longer.
 
-Then the record is read back:
+Before sending, the app saves a per-VIN record and reads it back. It checks the saved
+reply and final result as well. If dispatch expires before the bridge submits the frame,
+the previous record is restored. A lost connection alone cannot establish that nothing
+was sent. Records are local to the installation or browser origin. Clearing storage or
+switching devices loses this protection.
 
-- **Done** needs the same odometer, a new entry at that mileage, and the old entry moved down one place.
-  The record is the proof, so this also counts when the answer was lost.
-- **Accepted** is a positive reply, with the record not showing it yet. BMW's own job asks for no more
-  than that. A status other than none or `00` is noted in the log.
-- **Refused** needs a complete refusal that comes before a routine starts, and an unchanged record.
-  The screen names the reason and says whether trying again can help.
-- Anything else is reported as unknown.
+### How results are resolved
 
-The app settles an earlier attempt itself, from the car's record, each time the Battery page is read
-(`earlierAttempt()` in `app/core/car.js`). It never sends the user elsewhere:
+The immediate result, refresh and reconnect use the same rules in `app/core/car.js`.
 
-| What the car's record shows on a later connection | What the app does |
+| Evidence | Result |
 |---|---|
-| A registration at that mileage or later | Says it is done. Sends nothing more for 1,000 km |
-| Nothing new, and the car had answered yes | Says the car accepted it. Never repeats it |
-| Nothing new, no clear answer, less than ten minutes ago | Asks for the ignition to be off for ten minutes, then a new connection |
-| Nothing new, no clear answer, ten minutes or more ago | Allows one more try, behind all the same checks and the question |
-| Nothing new after two such tries | Stops, and points to the log |
-| Something else changed, or the odometer went backwards | Stops, and points to the log |
-| More than 1,000 km driven since | The note has run out: this is the next battery |
+| Positive reply, new entry within 20 km of the original mileage, prior entry moved down | Verified. The immediate odometer may advance up to 20 km. |
+| Positive reply without a confirming record | Accepted. A subsequent matching history can verify it. |
+| Explicit pre-start refusal with unchanged history throughout readback | Refused. Resolve the cause and reconnect before another confirmed attempt. |
+| Conflicting history, incomplete attempt, ambiguous failure or lost reply | Unconfirmed. Do not repeat. Check the vehicle's replacement history independently. |
 
-A try that did not go out, or that the car plainly refused, does not count and leaves the note as it was.
-A second try sends the same bytes again, so the worst case is a battery listed twice in the history.
+A contradictory reading is retained. Waiting and driving cannot unlock an unresolved
+attempt. The existing 1,000 km guard for a later replacement only expires if a previously
+verified record still matches. There is no automatic resend or manual override.
+
+Complete any investigation of an unexplained discharge first. Registration erases stored
+energy history. [BMW SI 61 13 05](https://static.nhtsa.gov/odi/tsbs/2024/MC-10249027-0001.pdf#page=2)
 
 Registration does not change the stored capacity or type. A different size, or a change between
 AGM and standard, also needs coding. This app does not code: that means rewriting the body

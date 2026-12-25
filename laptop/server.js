@@ -2,6 +2,7 @@
 // Listens on this computer only.
 const http = require('node:http');
 const net = require('node:net');
+const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -21,6 +22,7 @@ function isLocalAddress(host) {
 
 function createServer({ carPort = 6801, find = discover } = {}) {
   let socket = null;
+  let session = null;
   let registered = false; // one registration per connection, whatever the page asks
   let events = null;
   const seenVia = new Map(); // car address -> our adapter that found it
@@ -28,6 +30,7 @@ function createServer({ carPort = 6801, find = discover } = {}) {
   const emit = (event) => { if (events) events.write(`data: ${JSON.stringify(event)}\n\n`); };
 
   const drop = () => {
+    session = null;
     const old = socket;
     socket = null;
     // After a registration, bytes the car has not taken yet must not arrive later.
@@ -37,14 +40,25 @@ function createServer({ carPort = 6801, find = discover } = {}) {
 
   const connect = (host) => new Promise((resolve, reject) => {
     drop();
+    const id = randomUUID();
+    session = id;
     // The adapter gets a new address when it is plugged in again, so an old one is dropped.
     const mine = Object.values(os.networkInterfaces()).flat().map((a) => a.address);
     const via = mine.includes(seenVia.get(host)) ? seenVia.get(host) : localAddressFor(host);
     const next = net.createConnection({ host, port: carPort, localAddress: via });
     const timer = setTimeout(() => next.destroy(new Error('No answer at this address')), 5000);
     next.setNoDelay(true);
-    next.once('connect', () => { clearTimeout(timer); socket = next; registered = false; resolve(); });
-    next.on('data', (chunk) => { if (socket === next) emit({ type: 'data', data: chunk.toString('base64') }); });
+    next.once('connect', () => {
+      clearTimeout(timer);
+      if (id !== session) {
+        next.destroy();
+        return reject(new Error('Connection replaced'));
+      }
+      socket = next;
+      registered = false;
+      resolve(id);
+    });
+    next.on('data', (chunk) => { if (socket === next) emit({ type: 'data', session: id, data: chunk.toString('base64') }); });
     next.on('error', (error) => {
       clearTimeout(timer);
       reject(error.code ? new Error(`No car answered at ${host}. Check the address, the cable and the ignition. (${error.code})`) : error);
@@ -52,7 +66,7 @@ function createServer({ carPort = 6801, find = discover } = {}) {
     next.on('close', () => {
       if (socket !== next) return;
       socket = null;
-      emit({ type: 'close', reason: 'The car closed the connection' });
+      emit({ type: 'close', session: id, reason: 'The car closed the connection' });
     });
   });
 
@@ -60,14 +74,21 @@ function createServer({ carPort = 6801, find = discover } = {}) {
     connect: async ({ host }) => {
       if (!isLocalAddress(String(host))) throw new Error('Enter the car’s local IP address, such as 169.254.10.20');
       if (!events) throw new Error('The page is not listening yet, reload it');
-      await connect(host);
+      return connect(host);
     },
-    send: async ({ data }) => {
+    send: async ({ data, session: id, notAfter }) => {
       if (!socket) throw new Error('Not connected');
       const frame = Buffer.from(String(data), 'base64');
       const kind = frameKind(frame);
       if (!kind || (kind === 'register' && registered)) throw new Error('Blocked: not on the allowed list');
-      if (kind === 'register') registered = true;
+      if (id !== session) throw new Error('Connection changed');
+      if (kind === 'register') {
+        const remaining = notAfter - Date.now();
+        if (!Number.isSafeInteger(notAfter) || remaining <= 0 || remaining > 3000) {
+          return { notSent: 'expired' };
+        }
+        registered = true;
+      }
       socket.write(frame);
     },
     close: async () => drop(),
