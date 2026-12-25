@@ -97,8 +97,8 @@ Checked against other work:
 
 ### Read from BMW's own file (2026-12-24)
 
-A copy of `dme_bx8.prg` was read: revision 22.002, package 1.983, 4,141,953 bytes, SHA-256
-`18ffb9da…0765a`. `tools/read_prg.py` reads the instructions of a job
+The owner supplied a copy of `dme_bx8.prg` (revision 22.002, package 1.983, 4,141,953 bytes, SHA-256
+`18ffb9da…0765a`, from an ISTA-D 4.12 archive). `tools/read_prg.py` reads the instructions of a job
 without running anything: `python3 tools/read_prg.py dme_bx8.prg STEUERN_BATTERIETAUSCH_REGISTRIEREN`.
 The file is not in this repository. Its 163 job names are the public listing's 165, in the same order,
 less two OBD test jobs added in the later revision the listing was made from.
